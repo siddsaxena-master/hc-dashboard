@@ -26,7 +26,7 @@ const COLD = { lat: 40.3, lng: -73.9 };
 const W1 = '73d00000-0000-4000-8000-000000000001';
 
 const raw = readFileSync(new URL('./test-vectors/crew-plan-cases.json', import.meta.url));
-assert.equal(createHash('sha256').update(raw).digest('hex'), '072030b2dfd165823149a0e0afd1523caf326323812896b68d987608e7745af1');
+assert.equal(createHash('sha256').update(raw).digest('hex'), '76b7bbdc7bb6e164a42993ff81dbaae8546f05ed473f272aa9456804b85016e2');
 const V = JSON.parse(raw.toString('utf8'));
 const caseById = (id) => V.cases.find((c) => c.id === id);
 const departCases = V.cases.filter((c) => c.rule === 'DEPART' && c.packages.includes('worker'));

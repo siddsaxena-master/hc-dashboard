@@ -121,7 +121,8 @@
     "R11": "Who: pool = active crew_people passing hc_crew_person_ok for the market (roster: worker active, has a login, live field_workers.market = the market, not in never_schedule, not the App Review email; auto_pick yes; helpers: helper_market = the market, auto_pick ask; the owner row is auto_pick no and never auto-picked). Days in date order, rows in R13 order; candidates: the family continuity list first (people already on that job family, in order), then roster by rank, then fewest rows in the same Mon to Sun week (approved days included), then first name, then id; then helpers by rank, name. Approved days off are skipped silently; pending ones stay with amber pending_day_off. Take FREE candidates (no busy overlap that day) until need; if still short take busy candidates in order and flag red clash on this row; if still short red people_short (or red no_crew_in_market when the pool is empty). helper_ask (amber) on every row with a helper. drop_window_overlap (amber) on a receive or move row when receive_people >= 1 and one of its people has a timed row at another place starting inside the window or less than 2 hours before it. Never invents a person.",
     "R12": "long_day (amber) when one person's first busy_from to last busy_to that day is MORE than max_span_hours; on that person's first row.",
     "R13": "Output per market day: rows sorted by start (no start last), then kind, then key, in byte order; task gaps sorted; day gaps red first, then task_key (null first), then code. inputs_md5 = md5 of the sorted JSON of every fact used for that day (the job days on D and D + 1, the drops landing on D or allocated to those jobs, days off touching D, and the versions of settings, rules, sites, people and job cards). Same inputs give byte-identical output.",
-    "held": "Held at READ time, never stored: a row whose order (or its family head) is cancelled; a deliver row whose order job day is no longer its plan day (moved) or whose live Navigate address differs from its to_address (address). The live Navigate address uses the SAME rule the robot stores to_address by (READ-12): delivery_notes, else venue (blank after the next step counts as missing); every run of ASCII whitespace (space, tab, line feed, carriage return, form feed, vertical tab; SQL regex [ \\t\\n\\r\\f\\v]+) becomes one space and the ends are trimmed; when the result fails the word check, only its comma parts that pass the word check are kept, joined by \", \"; nothing left, or more than 200 characters, is none. Fulfilled or complete is done, not held. A count change alone is not held. Non-owners see the held words and no place, time, boxes or cars; the owner sees held and hold_reason.",
+    "word_check": "hc_crew_text_ok, the ONE word check for every stored text (crew words, labels, addresses, gap words, reasons): 1 to the field limit in characters and none of: the at sign or the dollar sign; a phone shape (regex \\(?[0-9]{3}\\)?[-. ][0-9]{3}[-. ][0-9]{4}); a run of 7 or more digits; http or www. (any case); a control character; \"billed\" anywhere in a word, any case (unbilled too); the supplier name as a word start, any case (regex \\mweee); the money words usd, dollar, dollars, cent, cents as whole words, any case; an amount with thousands commas (regex [0-9]{1,3}(,[0-9]{3})+); an amount with two decimals (regex [0-9]+\\.[0-9]{2} at a word end). The worker mirror (crewTextOk) must refuse exactly these (SAVE-05 samples).",
+    "held": "Held at READ time, never stored: a row whose order (or its family head) is cancelled; any row whose order is now filed in another market than the day (moved); a deliver row whose order job day is no longer its plan day (moved) or whose live Navigate address differs from its to_address (address). The live Navigate address uses the SAME rule the robot stores to_address by (READ-12): delivery_notes, else venue (blank after the next step counts as missing); every run of ASCII whitespace (space, tab, line feed, carriage return, form feed, vertical tab; SQL regex [ \\t\\n\\r\\f\\v]+) becomes one space and the ends are trimmed; when the result fails the word check, only its comma parts that pass the word check are kept, joined by \", \"; nothing left, or more than 200 characters, is none. Fulfilled or complete is done, not held. A count change alone is not held. Non-owners see the held words and no place, time, boxes or cars; the owner sees held and hold_reason.",
     "never": "Never: the App Review login or a never_schedule worker on any row (robot, put, save and notice each check), inactive rows, money, client contact, supplier or shortage words in crew text, the word billed, anything sent to a helper, Telegram to crew. With CREW_PLAN_MODE unset everything is off and the departure plan is byte-identical to today (garage origin)."
   },
   "contract_decisions": [
@@ -136,7 +137,15 @@
     "Reply codes (reply-shapes-073.md): well formed refusals answer a code with a plain sentence and save nothing; a wrong caller raises 42501; bad content raises 22023. Day writes answer off in mode off; setup works in every mode.",
     "proposal.md5 is the inputs_md5 of the put that made it; kept compares inputs_md5. A kept put clears the waiting proposal and sets status approved.",
     "crew_tomorrow id = md5('hc-crew-tomorrow-v1' || market || day || approved_version || person_id)::uuid; it shares the day_before thread (day-<market>-<day>) with collapse id crew-<market>-<day>-tomorrow.",
-    "The crew_change banner is time-sensitive (aps interruption-level) only when a held reason caused it."
+    "The crew_change banner is time-sensitive (aps interruption-level) only when a held reason caused it.",
+    "Review fixes of package M (2026-11-27): every crew banner (crew_plan from the database, crew_tomorrow from the worker) shows a held row as the held words and a person whose rows are all held only \"Your <day> plan is on hold. Sidd will confirm.\" (NOTICE-11 to 13); approve, Use new plan and save never refuse a held row, because the owner view flags it and the banners say On hold.",
+    "Owner crew_change banner (NOTICE-14 to 16): queued when a new or replaced proposal waits (its md5 differs from the one before), and when the robot finds a held row on an approved day even with no proposal (a held owner row), never for facts Sidd kept his plan over. id = md5('hc-crew-v1' || market || day || approved_version || coalesce(proposal md5, '') || held || 'owner' || 'crew_change')::uuid, where held is '' or the held rows as key=reason joined by ',' in key byte order; so each new state is queued once and a kept proposal never swallows the next one.",
+    "A deliver row for a job always carries the job's live Navigate address (rules.held): an owner save that changes it to anything else, or adds such a row with another address, is refused 22023 \"Change the address in the job's delivery notes.\" (SAVE-08).",
+    "A job re-filed to another market than its day's is held (moved) on every row, for crew, owner and the departure read (READ-13).",
+    "Managers (only with manager_can_approve) approve and choose only while the mode is on (else code off); a day or proposal with an owner-only red gap is refused 42501 \"Sidd must check this day first.\"; a manager's proposal view has reasons [] (APPROVE-08).",
+    "The robot write refuses rows for a market whose planned rule is not 1 (22023); a gaps-only day is still written (PUT-14).",
+    "Setup site updates (SETUP-09): the only active base of a planned market stays an active base in that market; a key left out keeps its value (address, hold_nights, opens_at, closes_at) and only a JSON null clears it; a changed hold_nights is saved with hold_confirmed false.",
+    "The owner person view (hc_crew_plan_read people) is exactly the 15 keys of reply-shapes 2.7; only the setup reply row adds id and helper_name; the robot view adds email."
   ],
   "gap_codes": {
     "no_time": {
@@ -246,7 +255,7 @@
       "placement": "day (task_key null)",
       "words": "{client}: address is in {state}. Shipped, or another crew?",
       "words_variants": {"too_far": "{client}: address is more than 250 km from {base}. Shipped, or another crew?"},
-      "fix": "Remove nothing; add rows by hand if the crew goes",
+      "fix": "Out of area: add rows yourself if the crew goes",
       "in_design_4_6": true
     },
     "needs_ampm": {
@@ -270,7 +279,7 @@
       "owner_only": true,
       "placement": "deliver",
       "words": "Marked invoiced but has no QuickBooks invoice and is not linked to a job.",
-      "fix": "Link the day (072 owner link)",
+      "fix": "On the calendar, open this job and tap Another day of this job",
       "in_design_4_6": true
     },
     "count_missing": {"level": "red", "owner_only": true, "placement": "deliver", "words": "Coconut count missing.", "fix": "Fix the count", "in_design_4_6": true},
@@ -428,7 +437,7 @@
       "owner_only": true,
       "placement": "day (task_key null)",
       "words": "{client}, {coconuts} coconuts: not planned ({market_words} is off).{ No coconut supply on record.}",
-      "fix": "None (v1 plans New York only)",
+      "fix": "None (for now the plan covers New York only)",
       "in_design_4_6": false
     }
   },
@@ -915,7 +924,7 @@
       "rule": "SCENARIO",
       "topics": ["sidd_week", "extras_unbilled", "helpers", "families_072", "cars_from_boxes", "drop_window_overlap"],
       "packages": ["worker", "sql", "hcapp"],
-      "about": "sidd-week (run sheet B2): Sidd's paper sheet for Fri Nov 27 to Tue Dec 1, drafted by the robot with 0 rows typed by hand. 7 of 7 sheet rows. Approve in 2 taps: Approve all clean days (Fri, Sat, Sun, Tue; amber counts as clean) plus Monday alone with its 1 owner-only red. The sql package checks the words (hc_crew_words builds them from these structured rows); hcapp checks the approve taps.",
+      "about": "sidd-week (run sheet B2): Sidd's paper sheet for Fri Nov 27 to Tue Dec 1, drafted by the robot with 0 rows typed by hand. 7 of 7 sheet rows. Approve in 3 taps and 2 server calls: Approve all clean days (Fri, Sat, Sun, Tue; amber counts as clean), then Approve on Monday and Yes, approve for its 1 owner-only red (its double check). The sql package checks the words (hc_crew_words builds them from these structured rows); hcapp checks the approve taps and calls.",
       "input": {"extends": "sidd_week"},
       "expected": {
         "days": [
@@ -1028,7 +1037,12 @@
           "extra_drop:73d00000-0000-4000-8000-000000000001:cart1": {"billed": false},
           "extra_pickup:73d00000-0000-4000-8000-000000000001:cart1": {"billed": false}
         },
-        "approve": {"clean_days": [["ny", "2026-11-27"], ["ny", "2026-11-28"], ["ny", "2026-11-29"], ["ny", "2026-12-01"]], "red_days": [["ny", "2026-11-30"]], "taps": 2},
+        "approve": {
+          "clean_days": [["ny", "2026-11-27"], ["ny", "2026-11-28"], ["ny", "2026-11-29"], ["ny", "2026-12-01"]],
+          "red_days": [["ny", "2026-11-30"]],
+          "calls": 2,
+          "taps": 3
+        },
         "totals": {"rows": 7, "rows_typed_by_hand": 0, "red": 1, "amber": 7}
       }
     },
@@ -1131,7 +1145,7 @@
         "no_tasks": [{"market": "ny", "day": "2026-11-27"}],
         "no_task_keys": ["move:7301", "receive:7301"],
         "forbidden_text_in_words": ["Weee", "weee", "billed", "Billed", "$", "@", "http"],
-        "approve": {"clean_days": [["ny", "2026-11-28"], ["ny", "2026-11-29"]], "red_days": [["ny", "2026-11-30"], ["ny", "2026-12-01"]], "taps": 3},
+        "approve": {"clean_days": [["ny", "2026-11-28"], ["ny", "2026-11-29"]], "red_days": [["ny", "2026-11-30"], ["ny", "2026-12-01"]], "calls": 3, "taps": 5},
         "totals": {"rows": 6, "rows_typed_by_hand": 0, "red": 2, "amber": 7}
       }
     },
@@ -3150,7 +3164,7 @@
           "push_queue": {
             "added": 1,
             "rows": [
-              {"id": "898f9989-b2dd-ba46-8aff-a08f443b7bf6", "kind": "alert", "title": "Crew plan changed", "body": "Mon Nov 30 crew plan changed: Crew start now 5:30 AM. Use new plan or keep yours in HC App.", "body_kind": "crew_change", "tokens": ["synthetic-token-oli"], "collapse_id": "crew-ny-2026-11-30", "thread_id": "crew-ny-2026-11-30", "time_sensitive": false}
+              {"id": "b5d2c4e3-1b4d-ecbd-61dd-1ec7325a6c03", "kind": "alert", "title": "Crew plan changed", "body": "Mon Nov 30 crew plan changed: Crew start now 5:30 AM. Use new plan or keep yours in HC App.", "body_kind": "crew_change", "tokens": ["synthetic-token-oli"], "collapse_id": "crew-ny-2026-11-30", "thread_id": "crew-ny-2026-11-30", "time_sensitive": false}
             ]
           }
         }
@@ -3337,7 +3351,7 @@
           "push_queue": {
             "added": 1,
             "rows": [
-              {"id": "898f9989-b2dd-ba46-8aff-a08f443b7bf6", "title": "Crew plan changed", "body": "Mon Nov 30: Client W was cancelled. Crew see On hold until you choose.", "body_kind": "crew_change", "tokens": ["synthetic-token-oli"], "time_sensitive": true}
+              {"id": "e56a5f57-00c2-5f17-8753-57d5f8071ef1", "title": "Crew plan changed", "body": "Mon Nov 30: Client W was cancelled. Crew see On hold until you choose.", "body_kind": "crew_change", "tokens": ["synthetic-token-oli"], "time_sensitive": true}
             ]
           }
         }
@@ -3942,12 +3956,26 @@
     {
       "id": "SAVE-05",
       "rule": "WORDS",
-      "about": "Every owner text fails closed on the word check (hc_crew_text_ok): no @, no $, no phone shape, no run of 7 or more digits, no http, no control characters (22023, nothing saved).",
+      "about": "Every owner text fails closed on the word check (hc_crew_text_ok, rules.word_check): no @, no $, no phone shape, no run of 7 or more digits, no link (http or www.), no control characters, never \"billed\" inside a word, never the supplier name as a word start, no money words (usd, dollars, cents) and no amount shapes (9,864 or 25.50) (22023, nothing saved).",
       "topics": ["word_check"],
       "packages": ["sql"],
       "input": {
         "extends": "approved_week",
-        "refuse_samples": ["Ask ana@example.test", "Tip $20", "Call 212-555-0100", "Call (212) 555-0100", "Gate code 1234567", "See http://example.test", "Tab\there"],
+        "refuse_samples": [
+          "Ask ana@example.test",
+          "Tip $20",
+          "Call 212-555-0100",
+          "Call (212) 555-0100",
+          "Gate code 1234567",
+          "See http://example.test",
+          "Tab\there",
+          "Coconut cart (unbilled)",
+          "Pay Cy 350 dollars cash",
+          "Total 9,864.29 USD",
+          "Fee 25.50 at the door",
+          "WeeeBiz boxes",
+          "See www.example.test"
+        ],
         "calls": [
           {"as": "oli", "fn": "hc_crew_day_save", "args": {"p_request_key": "73e00000-0000-4000-8000-000000000077", "p_market": "ny", "p_day": "2026-12-03", "p_tasks": ["$task:T_RECV2", {"key": null, "kind": "other", "order_id": null, "from_site": null, "to_site": null, "to_address": null, "boxes": null, "coconuts": null, "cars": 0, "need": 1, "people": [{"person_id": "73b00000-0000-4000-8000-000000000003", "car": null}], "start": "13:00", "end": null, "when": null, "label": "$sample1"}], "p_cancelled_keys": [], "p_expected_version": 1}},
           {"as": "oli", "fn": "hc_crew_day_save", "args": {"p_request_key": "73e00000-0000-4000-8000-000000000078", "p_market": "ny", "p_day": "2026-12-03", "p_tasks": ["$task:T_RECV2", {"key": null, "kind": "other", "order_id": null, "from_site": null, "to_site": null, "to_address": null, "boxes": null, "coconuts": null, "cars": 0, "need": 1, "people": [{"person_id": "73b00000-0000-4000-8000-000000000003", "car": null}], "start": "13:00", "end": null, "when": null, "label": "$sample2"}], "p_cancelled_keys": [], "p_expected_version": 1}},
@@ -3955,11 +3983,23 @@
           {"as": "oli", "fn": "hc_crew_day_save", "args": {"p_request_key": "73e00000-0000-4000-8000-000000000080", "p_market": "ny", "p_day": "2026-12-03", "p_tasks": ["$task:T_RECV2", {"key": null, "kind": "other", "order_id": null, "from_site": null, "to_site": null, "to_address": null, "boxes": null, "coconuts": null, "cars": 0, "need": 1, "people": [{"person_id": "73b00000-0000-4000-8000-000000000003", "car": null}], "start": "13:00", "end": null, "when": null, "label": "$sample4"}], "p_cancelled_keys": [], "p_expected_version": 1}},
           {"as": "oli", "fn": "hc_crew_day_save", "args": {"p_request_key": "73e00000-0000-4000-8000-000000000081", "p_market": "ny", "p_day": "2026-12-03", "p_tasks": ["$task:T_RECV2", {"key": null, "kind": "other", "order_id": null, "from_site": null, "to_site": null, "to_address": null, "boxes": null, "coconuts": null, "cars": 0, "need": 1, "people": [{"person_id": "73b00000-0000-4000-8000-000000000003", "car": null}], "start": "13:00", "end": null, "when": null, "label": "$sample5"}], "p_cancelled_keys": [], "p_expected_version": 1}},
           {"as": "oli", "fn": "hc_crew_day_save", "args": {"p_request_key": "73e00000-0000-4000-8000-000000000082", "p_market": "ny", "p_day": "2026-12-03", "p_tasks": ["$task:T_RECV2", {"key": null, "kind": "other", "order_id": null, "from_site": null, "to_site": null, "to_address": null, "boxes": null, "coconuts": null, "cars": 0, "need": 1, "people": [{"person_id": "73b00000-0000-4000-8000-000000000003", "car": null}], "start": "13:00", "end": null, "when": null, "label": "$sample6"}], "p_cancelled_keys": [], "p_expected_version": 1}},
-          {"as": "oli", "fn": "hc_crew_day_save", "args": {"p_request_key": "73e00000-0000-4000-8000-000000000083", "p_market": "ny", "p_day": "2026-12-03", "p_tasks": ["$task:T_RECV2", {"key": null, "kind": "other", "order_id": null, "from_site": null, "to_site": null, "to_address": null, "boxes": null, "coconuts": null, "cars": 0, "need": 1, "people": [{"person_id": "73b00000-0000-4000-8000-000000000003", "car": null}], "start": "13:00", "end": null, "when": null, "label": "$sample7"}], "p_cancelled_keys": [], "p_expected_version": 1}}
+          {"as": "oli", "fn": "hc_crew_day_save", "args": {"p_request_key": "73e00000-0000-4000-8000-000000000083", "p_market": "ny", "p_day": "2026-12-03", "p_tasks": ["$task:T_RECV2", {"key": null, "kind": "other", "order_id": null, "from_site": null, "to_site": null, "to_address": null, "boxes": null, "coconuts": null, "cars": 0, "need": 1, "people": [{"person_id": "73b00000-0000-4000-8000-000000000003", "car": null}], "start": "13:00", "end": null, "when": null, "label": "$sample7"}], "p_cancelled_keys": [], "p_expected_version": 1}},
+          {"as": "oli", "fn": "hc_crew_day_save", "args": {"p_request_key": "73e00000-0000-4000-8000-000000000084", "p_market": "ny", "p_day": "2026-12-03", "p_tasks": ["$task:T_RECV2", {"key": null, "kind": "other", "order_id": null, "from_site": null, "to_site": null, "to_address": null, "boxes": null, "coconuts": null, "cars": 0, "need": 1, "people": [{"person_id": "73b00000-0000-4000-8000-000000000003", "car": null}], "start": "13:00", "end": null, "when": null, "label": "$sample8"}], "p_cancelled_keys": [], "p_expected_version": 1}},
+          {"as": "oli", "fn": "hc_crew_day_save", "args": {"p_request_key": "73e00000-0000-4000-8000-000000000085", "p_market": "ny", "p_day": "2026-12-03", "p_tasks": ["$task:T_RECV2", {"key": null, "kind": "other", "order_id": null, "from_site": null, "to_site": null, "to_address": null, "boxes": null, "coconuts": null, "cars": 0, "need": 1, "people": [{"person_id": "73b00000-0000-4000-8000-000000000003", "car": null}], "start": "13:00", "end": null, "when": null, "label": "$sample9"}], "p_cancelled_keys": [], "p_expected_version": 1}},
+          {"as": "oli", "fn": "hc_crew_day_save", "args": {"p_request_key": "73e00000-0000-4000-8000-000000000086", "p_market": "ny", "p_day": "2026-12-03", "p_tasks": ["$task:T_RECV2", {"key": null, "kind": "other", "order_id": null, "from_site": null, "to_site": null, "to_address": null, "boxes": null, "coconuts": null, "cars": 0, "need": 1, "people": [{"person_id": "73b00000-0000-4000-8000-000000000003", "car": null}], "start": "13:00", "end": null, "when": null, "label": "$sample10"}], "p_cancelled_keys": [], "p_expected_version": 1}},
+          {"as": "oli", "fn": "hc_crew_day_save", "args": {"p_request_key": "73e00000-0000-4000-8000-000000000087", "p_market": "ny", "p_day": "2026-12-03", "p_tasks": ["$task:T_RECV2", {"key": null, "kind": "other", "order_id": null, "from_site": null, "to_site": null, "to_address": null, "boxes": null, "coconuts": null, "cars": 0, "need": 1, "people": [{"person_id": "73b00000-0000-4000-8000-000000000003", "car": null}], "start": "13:00", "end": null, "when": null, "label": "$sample11"}], "p_cancelled_keys": [], "p_expected_version": 1}},
+          {"as": "oli", "fn": "hc_crew_day_save", "args": {"p_request_key": "73e00000-0000-4000-8000-000000000088", "p_market": "ny", "p_day": "2026-12-03", "p_tasks": ["$task:T_RECV2", {"key": null, "kind": "other", "order_id": null, "from_site": null, "to_site": null, "to_address": null, "boxes": null, "coconuts": null, "cars": 0, "need": 1, "people": [{"person_id": "73b00000-0000-4000-8000-000000000003", "car": null}], "start": "13:00", "end": null, "when": null, "label": "$sample12"}], "p_cancelled_keys": [], "p_expected_version": 1}},
+          {"as": "oli", "fn": "hc_crew_day_save", "args": {"p_request_key": "73e00000-0000-4000-8000-000000000089", "p_market": "ny", "p_day": "2026-12-03", "p_tasks": ["$task:T_RECV2", {"key": null, "kind": "other", "order_id": null, "from_site": null, "to_site": null, "to_address": null, "boxes": null, "coconuts": null, "cars": 0, "need": 1, "people": [{"person_id": "73b00000-0000-4000-8000-000000000003", "car": null}], "start": "13:00", "end": null, "when": null, "label": "$sample13"}], "p_cancelled_keys": [], "p_expected_version": 1}}
         ]
       },
       "expected": {
         "replies": [
+          {"error": "22023", "message": "Some words are not allowed: no @, $, phone numbers, long numbers or links."},
+          {"error": "22023", "message": "Some words are not allowed: no @, $, phone numbers, long numbers or links."},
+          {"error": "22023", "message": "Some words are not allowed: no @, $, phone numbers, long numbers or links."},
+          {"error": "22023", "message": "Some words are not allowed: no @, $, phone numbers, long numbers or links."},
+          {"error": "22023", "message": "Some words are not allowed: no @, $, phone numbers, long numbers or links."},
+          {"error": "22023", "message": "Some words are not allowed: no @, $, phone numbers, long numbers or links."},
           {"error": "22023", "message": "Some words are not allowed: no @, $, phone numbers, long numbers or links."},
           {"error": "22023", "message": "Some words are not allowed: no @, $, phone numbers, long numbers or links."},
           {"error": "22023", "message": "Some words are not allowed: no @, $, phone numbers, long numbers or links."},
@@ -4238,6 +4278,483 @@
           {"v": 1, "code": "done", "site_id": "73c00000-0000-4000-8000-000000000002", "version": 4, "geo_status": "found"},
           {"code": "already", "geo_status": "found"},
           {"code": "done", "row": {"geo_status": "confirmed", "lat": 40.3, "lng": -73.9, "version": 5}}
+        ]
+      }
+    },
+    {
+      "id": "NOTICE-11",
+      "rule": "NOTICE",
+      "about": "Approving a day whose job was cancelled since the robot's last run: every crew banner shows a held row as \"On hold: Sidd is checking this job.\", never its stored trip words, and a person whose rows are ALL held is told only \"Your <day> plan is on hold. Sidd will confirm.\" (Ben, Client P cancelled, Tue Dec 1). His read says the same.",
+      "topics": ["held_after_cancel"],
+      "packages": ["sql"],
+      "input": {
+        "extends": "approved_week",
+        "rows": {
+          "orders": [
+            {"id": "73d00000-0000-4000-8000-000000000003", "client_name": "Client P", "market": "ny", "stage": "cancelled", "coconuts_qty": 75, "delivery_at_utc": "2026-12-01T00:00:00+00:00", "event_start_at": "2026-12-01T00:00:00+00:00", "venue": "Test Hall", "delivery_notes": "Test Hall, 9 Test Ave, New York, NY 10001", "stamp_status": "not_needed", "external_invoice_id": "97303", "cancelled_at": "2026-11-27T00:30:00Z", "total_cents": 123400, "invoice_fulfillment": {"read_status": "complete", "address": "Test Hall, 9 Test Ave, New York, NY 10001", "delivery_window": "10:00 AM", "cracking": "cocktail", "delivery_date": "2026-12-01"}}
+          ]
+        },
+        "calls": [
+          {"as": "oli", "fn": "hc_crew_day_approve", "args": {"p_request_key": "73e00000-0000-4000-8000-000000000201", "p_days": [{"market": "ny", "day": "2026-12-01", "expected_version": 1}], "p_confirm_red": true}},
+          {"as": "ben", "fn": "hc_crew_plan_read", "args": {"p_from": "2026-11-29", "p_to": "2026-12-03"}}
+        ]
+      },
+      "expected": {
+        "replies": [
+          {"code": "done"},
+          {"code": "ok", "day_checks": [{"market": "ny", "day": "2026-12-01", "held_tasks": {"deliver:73d00000-0000-4000-8000-000000000003": {"held": true, "words": "On hold: Sidd is checking this job.", "start": null, "to_address": null}}}]}
+        ],
+        "after": {
+          "push_queue": {
+            "added": 1,
+            "rows": [
+              {"id": "179ff8a4-7611-febb-5498-3225a9c78aa2", "kind": "alert", "title": "Your Tue Dec 1", "body": "Your Tue Dec 1 plan is on hold. Sidd will confirm.", "body_kind": "crew_plan", "tokens": ["synthetic-token-ben"], "collapse_id": "crew-ny-2026-12-01", "thread_id": "crew-ny-2026-12-01", "time_sensitive": false}
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "NOTICE-12",
+      "rule": "NOTICE",
+      "about": "Use new plan on a proposal built BEFORE its job was cancelled: Ana saw the held words before and sees them after, so she gets NO banner telling her to drive the new time; her read shows the row held.",
+      "topics": ["held_after_cancel"],
+      "packages": ["sql"],
+      "input": {
+        "extends": "approved_week",
+        "rows": {
+          "orders": [
+            {"id": "73d00000-0000-4000-8000-000000000005", "client_name": "Client Q", "market": "ny", "stage": "cancelled", "coconuts_qty": 90, "delivery_at_utc": "2026-12-02T00:00:00+00:00", "event_start_at": "2026-12-02T00:00:00+00:00", "venue": "Test Loft", "delivery_notes": "Test Loft, 5 Test St, New York, NY 10002", "stamp_status": "not_needed", "external_invoice_id": "97305", "cancelled_at": "2026-11-27T00:30:00Z", "total_cents": 123400, "invoice_fulfillment": {"read_status": "complete", "address": "Test Loft, 5 Test St, New York, NY 10002", "delivery_window": null, "cracking": "cocktail", "delivery_date": "2026-12-02"}, "delivery_request": {"status": "confirmed", "window": "9:00 AM", "date": "2026-12-02", "source": "owner"}}
+          ]
+        },
+        "calls": [
+          {"as": "oli", "fn": "hc_crew_day_choose", "args": {"p_request_key": "73e00000-0000-4000-8000-000000000202", "p_market": "ny", "p_day": "2026-12-02", "p_choice": "use_new", "p_person_id": null, "p_expected_version": 3}},
+          {"as": "ana", "fn": "hc_crew_plan_read", "args": {"p_from": "2026-11-29", "p_to": "2026-12-03"}}
+        ]
+      },
+      "expected": {
+        "replies": [
+          {"code": "done", "day": {"status": "approved", "approved_version": 2}},
+          {"code": "ok", "day_checks": [{"market": "ny", "day": "2026-12-02", "held_tasks": {"deliver:73d00000-0000-4000-8000-000000000005": {"held": true, "words": "On hold: Sidd is checking this job.", "start": null}}}]}
+        ],
+        "after": {"push_queue": {"added": 0}}
+      }
+    },
+    {
+      "id": "NOTICE-13",
+      "rule": "NOTICE",
+      "about": "A save on an approved day re-approves it; in each banner a held row reads \"On hold: Sidd is checking this job.\" next to the person's other rows (Client W cancelled: Ana's banner is the held words, then her prep row; Ben is off the plan).",
+      "topics": ["held_after_cancel"],
+      "packages": ["sql"],
+      "input": {
+        "extends": "approved_week",
+        "rows": {
+          "orders": [
+            {"id": "73d00000-0000-4000-8000-000000000001", "client_name": "Client W", "market": "ny", "stage": "cancelled", "coconuts_qty": 450, "delivery_at_utc": "2026-11-30T00:00:00+00:00", "event_start_at": "2026-11-30T00:00:00+00:00", "venue": "Test Pier", "delivery_notes": "Test Pier, 1 Test Pier, New York, NY 10011", "stamp_status": "not_ordered", "external_invoice_id": "97301", "cancelled_at": "2026-11-27T00:30:00Z", "total_cents": 123400, "invoice_fulfillment": {"read_status": "complete", "address": "Test Hall, 9 Test Ave, New York, NY 10001", "delivery_window": null, "cracking": "straw_hole", "delivery_date": "2026-11-30"}}
+          ]
+        },
+        "calls": [
+          {"as": "oli", "fn": "hc_crew_day_save", "args": {"p_request_key": "73e00000-0000-4000-8000-000000000203", "p_market": "ny", "p_day": "2026-11-30", "p_tasks": ["$task:T_W1", {"$task": "T_P_PREP", "people": [{"person_id": "73b00000-0000-4000-8000-000000000002", "car": null}]}], "p_cancelled_keys": [], "p_expected_version": 2}}
+        ]
+      },
+      "expected": {
+        "replies": [{"code": "done", "day": {"status": "approved", "approved_version": 2}}],
+        "after": {
+          "push_queue": {
+            "added": 2,
+            "rows": [
+              {"id": "957633fd-aece-2bcd-f888-63b006bd6ba0", "kind": "alert", "title": "Your Mon Nov 30 changed", "body": "On hold: Sidd is checking this job.\nAny time at Garage G: prep Client P for Tue Dec 1, 75 coconuts, cocktail cut.", "body_kind": "crew_plan", "tokens": ["synthetic-token-ana"], "collapse_id": "crew-ny-2026-11-30", "thread_id": "crew-ny-2026-11-30", "time_sensitive": false},
+              {"id": "41f210c5-27bc-9643-1b98-9610f6d58013", "kind": "alert", "title": "Your Mon Nov 30 changed", "body": "You are off the plan for Mon Nov 30.", "body_kind": "crew_plan", "tokens": ["synthetic-token-ben"], "collapse_id": "crew-ny-2026-11-30", "thread_id": "crew-ny-2026-11-30", "time_sensitive": false}
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "NOTICE-14",
+      "rule": "NOTICE",
+      "about": "Keep mine, then the job is cancelled: the second proposal on the SAME approved version still reaches Sidd at once (the owner banner id carries the proposal md5 and the held rows, so a kept proposal never swallows the next one), time-sensitive and naming what moved.",
+      "topics": ["held_after_cancel", "locks"],
+      "packages": ["sql"],
+      "input": {
+        "extends": "approved_week",
+        "calls": [
+          {"as": "robot", "fn": "hc_crew_plan_put", "args": {"p_request_key": "73e00000-0000-4000-8000-000000000204", "p_market": "ny", "p_day": "2026-11-30", "p_inputs_md5": "c738755757cb7e65a4d49d946895f94d", "p_expected_version": 2, "p_tasks": [{"$task": "T_W1", "start": "05:30", "busy_from": "05:30"}, "$task:T_P_PREP"], "p_gaps": [], "p_reasons": ["Crew start now 5:30 AM."]}},
+          {"as": "oli", "fn": "hc_crew_day_choose", "args": {"p_request_key": "73e00000-0000-4000-8000-000000000205", "p_market": "ny", "p_day": "2026-11-30", "p_choice": "keep", "p_person_id": null, "p_expected_version": 3}}
+        ],
+        "then": [
+          {
+            "rows": {
+              "orders": [
+                {"id": "73d00000-0000-4000-8000-000000000001", "client_name": "Client W", "market": "ny", "stage": "cancelled", "coconuts_qty": 450, "delivery_at_utc": "2026-11-30T00:00:00+00:00", "event_start_at": "2026-11-30T00:00:00+00:00", "venue": "Test Pier", "delivery_notes": "Test Pier, 1 Test Pier, New York, NY 10011", "stamp_status": "not_ordered", "external_invoice_id": "97301", "cancelled_at": "2026-11-27T00:30:00Z", "total_cents": 123400, "invoice_fulfillment": {"read_status": "complete", "address": "Test Hall, 9 Test Ave, New York, NY 10001", "delivery_window": null, "cracking": "straw_hole", "delivery_date": "2026-11-30"}}
+              ]
+            },
+            "calls": [
+              {"as": "robot", "fn": "hc_crew_plan_put", "args": {"p_request_key": "73e00000-0000-4000-8000-000000000206", "p_market": "ny", "p_day": "2026-11-30", "p_inputs_md5": "9cb60b024b82a91efce3d00eafb76b59", "p_expected_version": 4, "p_tasks": ["$task:T_P_PREP"], "p_gaps": [], "p_reasons": ["Client W was cancelled."]}}
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "replies": [{"code": "change_proposed", "version": 3}, {"code": "done", "day": {"status": "approved", "version": 4}}],
+        "after": {"push_queue": {"added": 1, "rows": [{"id": "b5d2c4e3-1b4d-ecbd-61dd-1ec7325a6c03", "time_sensitive": false}]}},
+        "then": [
+          {"replies": [{"code": "change_proposed", "version": 5}], "after": {"locked_columns_unchanged": [["ny", "2026-11-30"]], "push_queue": {"added": 1, "rows": [{"id": "e56a5f57-00c2-5f17-8753-57d5f8071ef1", "title": "Crew plan changed", "body": "Mon Nov 30: Client W was cancelled. Crew see On hold until you choose.", "body_kind": "crew_change", "tokens": ["synthetic-token-oli"], "time_sensitive": true}]}}}
+        ]
+      }
+    },
+    {
+      "id": "NOTICE-15",
+      "rule": "NOTICE",
+      "about": "A proposal already waits (a new delivery time) and then the job is cancelled: the replaced proposal still reaches Sidd at once, time-sensitive and naming what moved (the banner fires on every new proposal md5, not only when the day first becomes changed).",
+      "topics": ["held_after_cancel", "locks"],
+      "packages": ["sql"],
+      "input": {
+        "extends": "approved_week",
+        "rows": {
+          "orders": [
+            {"id": "73d00000-0000-4000-8000-000000000005", "client_name": "Client Q", "market": "ny", "stage": "cancelled", "coconuts_qty": 90, "delivery_at_utc": "2026-12-02T00:00:00+00:00", "event_start_at": "2026-12-02T00:00:00+00:00", "venue": "Test Loft", "delivery_notes": "Test Loft, 5 Test St, New York, NY 10002", "stamp_status": "not_needed", "external_invoice_id": "97305", "cancelled_at": "2026-11-27T00:30:00Z", "total_cents": 123400, "invoice_fulfillment": {"read_status": "complete", "address": "Test Loft, 5 Test St, New York, NY 10002", "delivery_window": null, "cracking": "cocktail", "delivery_date": "2026-12-02"}, "delivery_request": {"status": "confirmed", "window": "9:00 AM", "date": "2026-12-02", "source": "owner"}}
+          ]
+        },
+        "calls": [
+          {"as": "robot", "fn": "hc_crew_plan_put", "args": {"p_request_key": "73e00000-0000-4000-8000-000000000207", "p_market": "ny", "p_day": "2026-12-02", "p_inputs_md5": "c04c92d66abd0bec13675b1bc9c24ffe", "p_expected_version": 3, "p_tasks": [], "p_gaps": [], "p_reasons": ["Client Q was cancelled."]}}
+        ]
+      },
+      "expected": {
+        "replies": [{"code": "change_proposed", "status": "changed", "version": 4}],
+        "after": {
+          "locked_columns_unchanged": [["ny", "2026-12-02"]],
+          "days": [{"market": "ny", "day": "2026-12-02", "status": "changed", "proposal_md5": "c04c92d66abd0bec13675b1bc9c24ffe"}],
+          "push_queue": {
+            "added": 1,
+            "rows": [
+              {"id": "2c762611-a5a3-0549-264c-3a28cadd976c", "title": "Crew plan changed", "body": "Wed Dec 2: Client Q was cancelled. Crew see On hold until you choose.", "body_kind": "crew_change", "tokens": ["synthetic-token-oli"], "time_sensitive": true}
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "NOTICE-16",
+      "rule": "NOTICE",
+      "about": "A held OWNER row on an approved day still reaches Sidd: after his edit Client W's trip is an owner row (the robot never replaces it), so when Client W is cancelled the robot's next put finds the same plan (same, no proposal); Sidd still gets the time-sensitive banner, once (a second put with other facts and the same held rows queues nothing).",
+      "topics": ["held_after_cancel", "owner_rows"],
+      "packages": ["sql"],
+      "input": {
+        "extends": "approved_week",
+        "calls": [
+          {"as": "oli", "fn": "hc_crew_day_save", "args": {"p_request_key": "73e00000-0000-4000-8000-000000000208", "p_market": "ny", "p_day": "2026-11-30", "p_tasks": [{"$task": "T_W1", "people": [{"person_id": "73b00000-0000-4000-8000-000000000002", "car": 1}, {"person_id": "73b00000-0000-4000-8000-000000000003", "car": 2}]}, "$task:T_P_PREP"], "p_cancelled_keys": [], "p_expected_version": 2}}
+        ],
+        "then": [
+          {
+            "rows": {
+              "orders": [
+                {"id": "73d00000-0000-4000-8000-000000000001", "client_name": "Client W", "market": "ny", "stage": "cancelled", "coconuts_qty": 450, "delivery_at_utc": "2026-11-30T00:00:00+00:00", "event_start_at": "2026-11-30T00:00:00+00:00", "venue": "Test Pier", "delivery_notes": "Test Pier, 1 Test Pier, New York, NY 10011", "stamp_status": "not_ordered", "external_invoice_id": "97301", "cancelled_at": "2026-11-27T00:30:00Z", "total_cents": 123400, "invoice_fulfillment": {"read_status": "complete", "address": "Test Hall, 9 Test Ave, New York, NY 10001", "delivery_window": null, "cracking": "straw_hole", "delivery_date": "2026-11-30"}}
+              ]
+            },
+            "calls": [
+              {"as": "robot", "fn": "hc_crew_plan_put", "args": {"p_request_key": "73e00000-0000-4000-8000-000000000209", "p_market": "ny", "p_day": "2026-11-30", "p_inputs_md5": "9cb60b024b82a91efce3d00eafb76b59", "p_expected_version": 3, "p_tasks": ["$task:T_P_PREP"], "p_gaps": [], "p_reasons": ["Client W was cancelled."]}},
+              {"as": "robot", "fn": "hc_crew_plan_put", "args": {"p_request_key": "73e00000-0000-4000-8000-000000000210", "p_market": "ny", "p_day": "2026-11-30", "p_inputs_md5": "5e3e224e71a550898f16ce4b80a19b97", "p_expected_version": 4, "p_tasks": ["$task:T_P_PREP"], "p_gaps": [], "p_reasons": ["Client W was cancelled."]}}
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "replies": [{"code": "done", "day": {"status": "approved", "approved_version": 2}}],
+        "then": [
+          {"replies": [{"code": "same", "status": "approved"}, {"code": "same", "status": "approved"}], "after": {"locked_columns_unchanged": [["ny", "2026-11-30"]], "push_queue": {"added": 1, "rows": [{"id": "76cd5e1e-daad-9ae4-7009-1cd3d4fa653e", "title": "Crew plan changed", "body": "Mon Nov 30: Client W was cancelled. Crew see On hold until you choose.", "body_kind": "crew_change", "tokens": ["synthetic-token-oli"], "time_sensitive": true}]}}}
+        ]
+      }
+    },
+    {
+      "id": "SAVE-08",
+      "rule": "SAVE",
+      "about": "A delivery for a job goes to the job's own Navigate address: an owner edit that changes a deliver row's to_address, or a new deliver row for a job with another address, is refused (22023), so an owner save can never make a row read On hold or drop its leave-by trip. An address equal to the job's live Navigate address is accepted: after the notes changed, the held row is no longer held once Sidd takes it.",
+      "topics": ["held_after_cancel", "owner_rows"],
+      "packages": ["sql"],
+      "input": {
+        "extends": "approved_week",
+        "calls": [
+          {"as": "oli", "fn": "hc_crew_day_save", "args": {"p_request_key": "73e00000-0000-4000-8000-000000000211", "p_market": "ny", "p_day": "2026-11-30", "p_tasks": [{"$task": "T_W1", "to_address": "Test Pier, Gate 2, New York, NY 10011"}, "$task:T_P_PREP"], "p_cancelled_keys": [], "p_expected_version": 2}},
+          {"as": "oli", "fn": "hc_crew_day_save", "args": {"p_request_key": "73e00000-0000-4000-8000-000000000212", "p_market": "ny", "p_day": "2026-12-01", "p_tasks": ["$task:T_P_DEL", {"key": null, "kind": "deliver", "order_id": "73d00000-0000-4000-8000-000000000003", "from_site": null, "to_site": null, "to_address": "Test Dock, 7 Test Pl, New York, NY 10014", "boxes": 9, "coconuts": null, "cars": 1, "need": 1, "people": [{"person_id": "73b00000-0000-4000-8000-000000000002", "car": 1}], "start": "13:00", "end": null, "when": null, "label": null}], "p_cancelled_keys": [], "p_expected_version": 1}},
+          {"as": "oli", "fn": "hc_crew_day_save", "args": {"p_request_key": "73e00000-0000-4000-8000-000000000213", "p_market": "ny", "p_day": "2026-12-01", "p_tasks": ["$task:T_P_DEL", {"key": null, "kind": "deliver", "order_id": "73d00000-0000-4000-8000-000000000003", "from_site": null, "to_site": null, "to_address": "Test Hall, 9 Test Ave, New York, NY 10001", "boxes": 9, "coconuts": null, "cars": 1, "need": 1, "people": [{"person_id": "73b00000-0000-4000-8000-000000000002", "car": 1}], "start": "13:00", "end": null, "when": null, "label": null}], "p_cancelled_keys": [], "p_expected_version": 1}}
+        ],
+        "then": [
+          {
+            "rows": {
+              "orders": [
+                {"id": "73d00000-0000-4000-8000-000000000001", "client_name": "Client W", "market": "ny", "stage": "paid_full", "coconuts_qty": 450, "delivery_at_utc": "2026-11-30T00:00:00+00:00", "event_start_at": "2026-11-30T00:00:00+00:00", "venue": "Test Pier", "delivery_notes": "Test Dock, 7 Test Pl, New York, NY 10014", "stamp_status": "not_ordered", "external_invoice_id": "97301", "total_cents": 123400, "invoice_fulfillment": {"read_status": "complete", "address": "Test Hall, 9 Test Ave, New York, NY 10001", "delivery_window": null, "cracking": "straw_hole", "delivery_date": "2026-11-30"}}
+              ]
+            },
+            "calls": [
+              {"as": "oli", "fn": "hc_crew_plan_read", "args": {"p_from": "2026-11-29", "p_to": "2026-12-03"}},
+              {"as": "oli", "fn": "hc_crew_day_save", "args": {"p_request_key": "73e00000-0000-4000-8000-000000000214", "p_market": "ny", "p_day": "2026-11-30", "p_tasks": [{"$task": "T_W1", "to_address": "Test Dock, 7 Test Pl, New York, NY 10014"}, "$task:T_P_PREP"], "p_cancelled_keys": [], "p_expected_version": 2}},
+              {"as": "oli", "fn": "hc_crew_plan_read", "args": {"p_from": "2026-11-29", "p_to": "2026-12-03"}},
+              {"as": "ana", "fn": "hc_crew_plan_read", "args": {"p_from": "2026-11-29", "p_to": "2026-12-03"}}
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "replies": [
+          {"error": "22023", "message": "Change the address in the job's delivery notes."},
+          {"error": "22023", "message": "Change the address in the job's delivery notes."},
+          {"code": "done", "day": {"status": "draft", "version": 2}}
+        ],
+        "after": {"locked_columns_unchanged": [["ny", "2026-11-30"]]},
+        "then": [
+          {"replies": [{"day_checks": [{"market": "ny", "day": "2026-11-30", "task_hold_reason": {"deliver:73d00000-0000-4000-8000-000000000001": "address"}}]}, {"code": "done", "day": {"status": "approved", "approved_version": 2}}, {"day_checks": [{"market": "ny", "day": "2026-11-30", "task_hold_reason": {"deliver:73d00000-0000-4000-8000-000000000001": null}}]}, {"day_checks": [{"market": "ny", "day": "2026-11-30", "task_held": {"deliver:73d00000-0000-4000-8000-000000000001": false}}]}]}
+        ]
+      }
+    },
+    {
+      "id": "READ-13",
+      "rule": "READ",
+      "about": "Held when the job is re-filed to another market after approval (a Jarvis or app market fix, same address): the ny row reads held (moved) for crew and owner, and the departure plan drops its trip (order isolation; people isolation is the person check).",
+      "topics": ["held_after_cancel", "market_isolation"],
+      "packages": ["sql"],
+      "input": {
+        "extends": "approved_week",
+        "rows": {
+          "orders": [
+            {"id": "73d00000-0000-4000-8000-000000000001", "client_name": "Client W", "market": "vegas", "stage": "paid_full", "coconuts_qty": 450, "delivery_at_utc": "2026-11-30T00:00:00+00:00", "event_start_at": "2026-11-30T00:00:00+00:00", "venue": "Test Pier", "delivery_notes": "Test Pier, 1 Test Pier, New York, NY 10011", "stamp_status": "not_ordered", "external_invoice_id": "97301", "total_cents": 123400, "invoice_fulfillment": {"read_status": "complete", "address": "Test Hall, 9 Test Ave, New York, NY 10001", "delivery_window": null, "cracking": "straw_hole", "delivery_date": "2026-11-30"}}
+          ]
+        },
+        "calls": [
+          {"as": "ana", "fn": "hc_crew_plan_read", "args": {"p_from": "2026-11-29", "p_to": "2026-12-03"}},
+          {"as": "oli", "fn": "hc_crew_plan_read", "args": {"p_from": "2026-11-29", "p_to": "2026-12-03"}},
+          {"as": "robot", "fn": "hc_crew_departure_origins", "args": {"p_from": "2026-11-30", "p_to": "2026-11-30"}}
+        ]
+      },
+      "expected": {
+        "replies": [
+          {"code": "ok", "day_checks": [{"market": "ny", "day": "2026-11-30", "held_tasks": {"deliver:73d00000-0000-4000-8000-000000000001": {"held": true, "words": "On hold: Sidd is checking this job.", "to_address": null, "start": null}}}]},
+          {"code": "ok", "day_checks": [{"market": "ny", "day": "2026-11-30", "task_hold_reason": {"deliver:73d00000-0000-4000-8000-000000000001": "moved", "prep:73d00000-0000-4000-8000-000000000003": null}}]},
+          {"code": "ok", "trips": []}
+        ]
+      }
+    },
+    {
+      "id": "READ-14",
+      "rule": "READ",
+      "about": "Notes the robot cleans never read as a new address (the review replay; its phone number variant runs in the SQL twin, as the contract holds no phone shape): money words after the address, double spaces, a line break and a carriage return. The row is not held for anyone and the departure trip is kept. Notes over 200 characters are no address: held, the trip dropped.",
+      "topics": ["held_after_cancel", "word_check"],
+      "packages": ["sql"],
+      "input": {
+        "extends": "approved_week",
+        "rows": {
+          "orders": [
+            {"id": "73d00000-0000-4000-8000-000000000001", "client_name": "Client W", "market": "ny", "stage": "paid_full", "coconuts_qty": 450, "delivery_at_utc": "2026-11-30T00:00:00+00:00", "event_start_at": "2026-11-30T00:00:00+00:00", "venue": "Test Pier", "delivery_notes": "Test Pier, 1 Test Pier, New York, NY 10011, gate fee 20 dollars", "stamp_status": "not_ordered", "external_invoice_id": "97301", "total_cents": 123400, "invoice_fulfillment": {"read_status": "complete", "address": "Test Hall, 9 Test Ave, New York, NY 10001", "delivery_window": null, "cracking": "straw_hole", "delivery_date": "2026-11-30"}}
+          ]
+        },
+        "calls": [
+          {"as": "ana", "fn": "hc_crew_plan_read", "args": {"p_from": "2026-11-29", "p_to": "2026-12-03"}},
+          {"as": "robot", "fn": "hc_crew_departure_origins", "args": {"p_from": "2026-11-30", "p_to": "2026-11-30"}}
+        ],
+        "then": [
+          {
+            "rows": {
+              "orders": [
+                {"id": "73d00000-0000-4000-8000-000000000001", "client_name": "Client W", "market": "ny", "stage": "paid_full", "coconuts_qty": 450, "delivery_at_utc": "2026-11-30T00:00:00+00:00", "event_start_at": "2026-11-30T00:00:00+00:00", "venue": "Test Pier", "delivery_notes": "Test Pier,  1 Test Pier,  New York,  NY 10011", "stamp_status": "not_ordered", "external_invoice_id": "97301", "total_cents": 123400, "invoice_fulfillment": {"read_status": "complete", "address": "Test Hall, 9 Test Ave, New York, NY 10001", "delivery_window": null, "cracking": "straw_hole", "delivery_date": "2026-11-30"}}
+              ]
+            },
+            "calls": [
+              {"as": "ana", "fn": "hc_crew_plan_read", "args": {"p_from": "2026-11-29", "p_to": "2026-12-03"}},
+              {"as": "robot", "fn": "hc_crew_departure_origins", "args": {"p_from": "2026-11-30", "p_to": "2026-11-30"}}
+            ]
+          },
+          {
+            "rows": {
+              "orders": [
+                {"id": "73d00000-0000-4000-8000-000000000001", "client_name": "Client W", "market": "ny", "stage": "paid_full", "coconuts_qty": 450, "delivery_at_utc": "2026-11-30T00:00:00+00:00", "event_start_at": "2026-11-30T00:00:00+00:00", "venue": "Test Pier", "delivery_notes": "Test Pier,\n1 Test Pier,\r\nNew York, NY 10011", "stamp_status": "not_ordered", "external_invoice_id": "97301", "total_cents": 123400, "invoice_fulfillment": {"read_status": "complete", "address": "Test Hall, 9 Test Ave, New York, NY 10001", "delivery_window": null, "cracking": "straw_hole", "delivery_date": "2026-11-30"}}
+              ]
+            },
+            "calls": [
+              {"as": "ana", "fn": "hc_crew_plan_read", "args": {"p_from": "2026-11-29", "p_to": "2026-12-03"}},
+              {"as": "robot", "fn": "hc_crew_departure_origins", "args": {"p_from": "2026-11-30", "p_to": "2026-11-30"}}
+            ]
+          },
+          {
+            "rows": {
+              "orders": [
+                {"id": "73d00000-0000-4000-8000-000000000001", "client_name": "Client W", "market": "ny", "stage": "paid_full", "coconuts_qty": 450, "delivery_at_utc": "2026-11-30T00:00:00+00:00", "event_start_at": "2026-11-30T00:00:00+00:00", "venue": "Test Pier", "delivery_notes": "Test Pier, 1 Test Pier, New York, NY 10011, Gate Gate Gate Gate Gate Gate Gate Gate Gate Gate Gate Gate Gate Gate Gate Gate Gate Gate Gate Gate Gate Gate Gate Gate Gate Gate Gate Gate Gate Gate Gate Gate Gate Gate Gate Gate Gate Gate Gate Gate ", "stamp_status": "not_ordered", "external_invoice_id": "97301", "total_cents": 123400, "invoice_fulfillment": {"read_status": "complete", "address": "Test Hall, 9 Test Ave, New York, NY 10001", "delivery_window": null, "cracking": "straw_hole", "delivery_date": "2026-11-30"}}
+              ]
+            },
+            "calls": [
+              {"as": "oli", "fn": "hc_crew_plan_read", "args": {"p_from": "2026-11-29", "p_to": "2026-12-03"}},
+              {"as": "robot", "fn": "hc_crew_departure_origins", "args": {"p_from": "2026-11-30", "p_to": "2026-11-30"}}
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "replies": [
+          {"code": "ok", "day_checks": [{"market": "ny", "day": "2026-11-30", "held_tasks": {"deliver:73d00000-0000-4000-8000-000000000001": {"held": false, "words": "6:00 AM Cold storage B: pick up 50 boxes, 2 cars (Ana car 1, Cy car 2). Deliver to Client W at Test Pier, 1 Test Pier, New York, NY 10011.", "to_address": "Test Pier, 1 Test Pier, New York, NY 10011"}}}]},
+          {"code": "ok", "trips": [{"order_id": "73d00000-0000-4000-8000-000000000001", "to_address": "Test Pier, 1 Test Pier, New York, NY 10011"}]}
+        ],
+        "then": [
+          {"replies": [{"day_checks": [{"market": "ny", "day": "2026-11-30", "task_held": {"deliver:73d00000-0000-4000-8000-000000000001": false}}]}, {"code": "ok", "trips": [{"order_id": "73d00000-0000-4000-8000-000000000001"}]}]},
+          {"replies": [{"day_checks": [{"market": "ny", "day": "2026-11-30", "task_held": {"deliver:73d00000-0000-4000-8000-000000000001": false}}]}, {"code": "ok", "trips": [{"order_id": "73d00000-0000-4000-8000-000000000001"}]}]},
+          {"replies": [{"day_checks": [{"market": "ny", "day": "2026-11-30", "task_hold_reason": {"deliver:73d00000-0000-4000-8000-000000000001": "address"}}]}, {"code": "ok", "trips": []}]}
+        ]
+      }
+    },
+    {
+      "id": "APPROVE-08",
+      "rule": "APPROVE",
+      "about": "Manager approval limits (only with manager_can_approve): while the plan is not on he gets off, as his read does; a day whose red question is owner only (he cannot read it) is refused 42501 \"Sidd must check this day first.\", for approve and for Use new plan; his view of a proposal carries no reasons (the robot's reasons are owner words). Sidd can still do both.",
+      "topics": ["market_isolation"],
+      "packages": ["sql"],
+      "input": {
+        "extends": "approved_week",
+        "settings": {"manager_can_approve": true, "mode": "practice"},
+        "calls": [
+          {"as": "ana", "fn": "hc_crew_day_approve", "args": {"p_request_key": "73e00000-0000-4000-8000-000000000215", "p_days": [{"market": "ny", "day": "2026-11-29", "expected_version": 1}], "p_confirm_red": false}},
+          {"as": "ana", "fn": "hc_crew_day_choose", "args": {"p_request_key": "73e00000-0000-4000-8000-000000000216", "p_market": "ny", "p_day": "2026-12-02", "p_choice": "use_new", "p_person_id": null, "p_expected_version": 3}}
+        ],
+        "then": [
+          {"settings": {"mode": "on"}, "calls": [{"as": "ana", "fn": "hc_crew_day_approve", "args": {"p_request_key": "73e00000-0000-4000-8000-000000000217", "p_days": [{"market": "ny", "day": "2026-12-01", "expected_version": 1}], "p_confirm_red": true}}, {"as": "ana", "fn": "hc_crew_plan_read", "args": {"p_from": "2026-11-29", "p_to": "2026-12-03"}}]},
+          {
+            "rows": {
+              "crew_plan_days": [
+                {"market": "ny", "plan_day": "2026-12-02", "status": "changed", "tasks": ["$task:T_Q_DEL"], "cancelled_keys": [], "gaps": [], "red_count": 0, "amber_count": 0, "inputs_md5": "b0487b49b3eaa1fb7e636c2bcf50d3b8", "proposal": {"tasks": ["$task:T_Q_NEW"], "gaps": [{"code": "boxes_short", "level": "red", "owner_only": true, "task_key": "deliver:73d00000-0000-4000-8000-000000000005", "words": "0 boxes on record, 10 needed."}], "reasons": ["Delivery time now 9:00 AM."], "md5": "b0487b49b3eaa1fb7e636c2bcf50d3b8"}, "kept_md5": [], "helper_told": {}, "version": 3, "approved_version": 1, "approved_tasks_md5": null, "approved_at": "2026-11-26T22:00:00Z", "approved_by": "73a00000-0000-4000-8000-000000000001", "generated_at": "2026-11-26T23:17:00Z", "updated_at": "2026-11-26T23:17:00Z"}
+              ]
+            },
+            "calls": [
+              {"as": "ana", "fn": "hc_crew_day_choose", "args": {"p_request_key": "73e00000-0000-4000-8000-000000000218", "p_market": "ny", "p_day": "2026-12-02", "p_choice": "use_new", "p_person_id": null, "p_expected_version": 3}},
+              {"as": "oli", "fn": "hc_crew_day_approve", "args": {"p_request_key": "73e00000-0000-4000-8000-000000000219", "p_days": [{"market": "ny", "day": "2026-12-01", "expected_version": 1}], "p_confirm_red": true}},
+              {"as": "oli", "fn": "hc_crew_day_choose", "args": {"p_request_key": "73e00000-0000-4000-8000-000000000220", "p_market": "ny", "p_day": "2026-12-02", "p_choice": "use_new", "p_person_id": null, "p_expected_version": 3}}
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "replies": [{"code": "off", "message": "The crew plan is off. Nothing was saved."}, {"code": "off", "message": "The crew plan is off. Nothing was saved."}],
+        "after": {"unchanged_days": [["ny", "2026-11-29"], ["ny", "2026-12-02"]]},
+        "then": [
+          {"replies": [{"error": "42501", "message": "Sidd must check this day first."}, {"code": "ok", "day_checks": [{"market": "ny", "day": "2026-12-02", "proposal_reasons": []}]}], "after": {"unchanged_days": [["ny", "2026-12-01"]]}},
+          {"replies": [{"error": "42501", "message": "Sidd must check this day first."}, {"code": "done"}, {"code": "done"}]}
+        ]
+      }
+    },
+    {
+      "id": "PUT-14",
+      "rule": "PUT",
+      "about": "A market whose planned rule is 0 (Las Vegas) never gets robot rows, whatever the robot sends (22023, nothing written or logged); its owner-only notes (a gaps-only day) are still written.",
+      "topics": ["market_isolation"],
+      "packages": ["sql"],
+      "input": {
+        "extends": "approved_week",
+        "rows": {
+          "orders": [
+            {"id": "73d00000-0000-4000-8000-000000000006", "client_name": "Client V", "market": "vegas", "stage": "paid_full", "coconuts_qty": 90, "delivery_at_utc": "2026-12-04T00:00:00+00:00", "event_start_at": "2026-12-04T00:00:00+00:00", "venue": "Test Expo", "delivery_notes": "Test Expo, 3 Test Blvd, Las Vegas, NV 89100", "stamp_status": "not_needed", "total_cents": 123400}
+          ]
+        },
+        "calls": [
+          {
+            "as": "robot",
+            "fn": "hc_crew_plan_put",
+            "args": {
+              "p_request_key": "73e00000-0000-4000-8000-000000000221",
+              "p_market": "vegas",
+              "p_day": "2026-12-03",
+              "p_inputs_md5": "9fe83623d5693a8a3bac65c5522212db",
+              "p_expected_version": 0,
+              "p_tasks": [
+                {"key": "prep:73d00000-0000-4000-8000-000000000006", "source": "robot", "kind": "prep", "order_id": "73d00000-0000-4000-8000-000000000006", "supply_id": null, "from_site": null, "to_site": null, "to_address": null, "boxes": 10, "coconuts": 90, "cars": 0, "need": 1, "people": [{"person_id": "73b00000-0000-4000-8000-000000000006", "car": null}], "start": null, "end": null, "busy_from": null, "busy_to": null, "when": "any_time", "time_source": "none", "leave_by": null, "drive_min": null, "route_at": null, "gaps": [], "label": null, "words": "", "why": null}
+              ],
+              "p_gaps": [],
+              "p_reasons": []
+            }
+          },
+          {"as": "robot", "fn": "hc_crew_plan_put", "args": {"p_request_key": "73e00000-0000-4000-8000-000000000222", "p_market": "vegas", "p_day": "2026-12-04", "p_inputs_md5": "7b923e3e97211d7074691a352ede9c71", "p_expected_version": 0, "p_tasks": [], "p_gaps": [{"code": "market_not_planned", "level": "amber", "owner_only": true, "task_key": null, "words": "Client V, 90 coconuts: not planned (Las Vegas is off)."}], "p_reasons": []}}
+        ]
+      },
+      "expected": {
+        "replies": [{"error": "22023", "message": "Las Vegas is not planned, so the robot writes no rows there."}, {"code": "written", "status": "draft", "version": 1}],
+        "after": {"log_added": 1}
+      }
+    },
+    {
+      "id": "SAVE-09",
+      "rule": "SAVE",
+      "about": "Remove a robot row Sidd already edited: the edit keeps the robot key (source owner), so the remove must still list that key in cancelled_keys (HC App lists every removed key that does not start with own:). Leaving it out is refused (22023) as for any robot row; listing it is done, and the robot never brings the row back.",
+      "topics": ["owner_rows"],
+      "packages": ["sql", "hcapp"],
+      "input": {
+        "extends": "approved_week",
+        "calls": [
+          {"as": "oli", "fn": "hc_crew_day_save", "args": {"p_request_key": "73e00000-0000-4000-8000-000000000223", "p_market": "ny", "p_day": "2026-12-03", "p_tasks": [{"$task": "T_RECV2", "boxes": 10}], "p_cancelled_keys": [], "p_expected_version": 1}},
+          {"as": "oli", "fn": "hc_crew_day_save", "args": {"p_request_key": "73e00000-0000-4000-8000-000000000224", "p_market": "ny", "p_day": "2026-12-03", "p_tasks": [], "p_cancelled_keys": [], "p_expected_version": 2}},
+          {"as": "oli", "fn": "hc_crew_day_save", "args": {"p_request_key": "73e00000-0000-4000-8000-000000000225", "p_market": "ny", "p_day": "2026-12-03", "p_tasks": [], "p_cancelled_keys": ["receive:7304"], "p_expected_version": 2}},
+          {"as": "robot", "fn": "hc_crew_plan_put", "args": {"p_request_key": "73e00000-0000-4000-8000-000000000226", "p_market": "ny", "p_day": "2026-12-03", "p_inputs_md5": "56c33469142cab627d264b220d0695a8", "p_expected_version": 3, "p_tasks": ["$task:T_RECV2"], "p_gaps": [], "p_reasons": []}}
+        ]
+      },
+      "expected": {
+        "replies": [
+          {"code": "done", "day": {"status": "draft", "version": 2}},
+          {"error": "22023", "message": "A removed robot row must be listed in cancelled keys."},
+          {"code": "done", "day": {"status": "draft", "version": 3}},
+          {"code": "written"}
+        ],
+        "after": {"days": [{"market": "ny", "day": "2026-12-03", "task_keys": [], "cancelled_keys": ["receive:7304"]}]}
+      }
+    },
+    {
+      "id": "READ-15",
+      "rule": "READ",
+      "about": "Held on a DRAFT day too: the owner read computes held on every day, drafts and proposals included. A clean draft (red 0) whose job was cancelled after the robot ran reads held true (cancelled) for the owner. HC App leaves such a day out of Approve all clean days and does not approve it until the robot redrafts it or Sidd edits the day (the server alone would approve it and send the crew an On hold banner for a job that is gone). The same read carries the one-line why a robot put stored (Thu Dec 3), as written.",
+      "topics": ["held_after_cancel"],
+      "packages": ["sql", "hcapp"],
+      "input": {
+        "extends": "approved_week",
+        "rows": {
+          "orders": [
+            {"id": "73d00000-0000-4000-8000-000000000003", "client_name": "Client P", "market": "ny", "stage": "cancelled", "coconuts_qty": 75, "delivery_at_utc": "2026-12-01T00:00:00+00:00", "event_start_at": "2026-12-01T00:00:00+00:00", "venue": "Test Hall", "delivery_notes": "Test Hall, 9 Test Ave, New York, NY 10001", "stamp_status": "not_needed", "external_invoice_id": "97303", "cancelled_at": "2026-11-27T00:30:00Z", "total_cents": 123400, "invoice_fulfillment": {"read_status": "complete", "address": "Test Hall, 9 Test Ave, New York, NY 10001", "delivery_window": "10:00 AM", "cracking": "cocktail", "delivery_date": "2026-12-01"}}
+          ],
+          "crew_plan_days": [
+            {"market": "ny", "plan_day": "2026-12-01", "status": "draft", "tasks": [{"$task": "T_P_DEL", "gaps": ["time_unconfirmed"]}], "cancelled_keys": [], "gaps": [{"code": "time_unconfirmed", "level": "amber", "owner_only": false, "task_key": "deliver:73d00000-0000-4000-8000-000000000003", "words": "Time is from the invoice only; phones show no leave-by until you confirm it."}], "red_count": 0, "amber_count": 1, "inputs_md5": "de695976ae08d19f726f0ba4342862b1", "proposal": null, "kept_md5": [], "helper_told": {}, "version": 1, "approved_version": 0, "approved_tasks_md5": null, "approved_at": null, "approved_by": null, "generated_at": "2026-11-26T23:17:00Z", "updated_at": "2026-11-26T23:17:00Z"}
+          ]
+        },
+        "calls": [
+          {"as": "robot", "fn": "hc_crew_plan_put", "args": {"p_request_key": "73e00000-0000-4000-8000-000000000227", "p_market": "ny", "p_day": "2026-12-03", "p_inputs_md5": "5a05bb78bd686e084f802f7d08eac71c", "p_expected_version": 1, "p_tasks": [{"$task": "T_RECV2", "why": "Drop window 10:00 AM to 6:00 PM (robot put)."}], "p_gaps": [], "p_reasons": []}},
+          {"as": "oli", "fn": "hc_crew_plan_read", "args": {"p_from": "2026-11-29", "p_to": "2026-12-03"}}
+        ]
+      },
+      "expected": {
+        "replies": [
+          {"code": "written", "status": "draft", "version": 2},
+          {"code": "ok", "day_checks": [{"market": "ny", "day": "2026-12-01", "status": "draft", "red_count": 0, "task_held": {"deliver:73d00000-0000-4000-8000-000000000003": true}, "task_hold_reason": {"deliver:73d00000-0000-4000-8000-000000000003": "cancelled"}}, {"market": "ny", "day": "2026-12-03", "status": "draft", "held_tasks": {"receive:7304": {"source": "robot", "held": false, "hold_reason": null, "why": "Drop window 10:00 AM to 6:00 PM (robot put)."}}}]}
+        ]
+      }
+    },
+    {
+      "id": "SETUP-09",
+      "rule": "SETUP",
+      "about": "Places, the edges: the only active base of a planned market (New York) is never switched off, moved to another market or made another kind of place (22023); on an update a key left out keeps its value (address, hold nights, opening and closing time) and only a JSON null clears it; a changed hold is always saved unconfirmed (Confirm is its own tap).",
+      "topics": [],
+      "packages": ["sql"],
+      "input": {
+        "extends": "approved_week",
+        "calls": [
+          {"as": "oli", "fn": "hc_crew_setup_save", "args": {"p_request_key": "73e00000-0000-4000-8000-000000000223", "p_kind": "site", "p_row": {"id": "73c00000-0000-4000-8000-000000000001", "market": "ny", "kind": "base", "label": "Garage G", "address": "1 Test Garage Rd, Testville, NJ 07001", "lat": 40.1, "lng": -74.1, "geo_status": "confirmed", "fence_m": 150, "hold_nights": 1, "hold_confirmed": true, "can_prep": "yes", "opens_at": null, "closes_at": null, "active": false, "version": 2}, "p_expected_version": 2}},
+          {"as": "oli", "fn": "hc_crew_setup_save", "args": {"p_request_key": "73e00000-0000-4000-8000-000000000224", "p_kind": "site", "p_row": {"id": "73c00000-0000-4000-8000-000000000001", "market": "vegas", "kind": "base", "label": "Garage G", "address": "1 Test Garage Rd, Testville, NJ 07001", "lat": 40.1, "lng": -74.1, "geo_status": "confirmed", "fence_m": 150, "hold_nights": 1, "hold_confirmed": true, "can_prep": "yes", "opens_at": null, "closes_at": null, "active": true, "version": 2}, "p_expected_version": 2}},
+          {"as": "oli", "fn": "hc_crew_setup_save", "args": {"p_request_key": "73e00000-0000-4000-8000-000000000225", "p_kind": "site", "p_row": {"id": "73c00000-0000-4000-8000-000000000001", "market": "ny", "kind": "other", "label": "Garage G", "address": "1 Test Garage Rd, Testville, NJ 07001", "lat": 40.1, "lng": -74.1, "geo_status": "confirmed", "fence_m": 150, "hold_nights": 1, "hold_confirmed": true, "can_prep": "yes", "opens_at": null, "closes_at": null, "active": true, "version": 2}, "p_expected_version": 2}},
+          {"as": "oli", "fn": "hc_crew_setup_save", "args": {"p_request_key": "73e00000-0000-4000-8000-000000000226", "p_kind": "site", "p_row": {"id": "73c00000-0000-4000-8000-000000000001", "market": "ny", "kind": "base", "label": "Garage G", "address": "1 Test Garage Rd, Testville, NJ 07001", "can_prep": "yes", "fence_m": 150, "active": true}, "p_expected_version": 2}},
+          {"as": "oli", "fn": "hc_crew_setup_save", "args": {"p_request_key": "73e00000-0000-4000-8000-000000000227", "p_kind": "site", "p_row": {"id": "73c00000-0000-4000-8000-000000000001", "market": "ny", "kind": "base", "label": "Garage G", "address": "1 Test Garage Rd, Testville, NJ 07001", "can_prep": "yes", "fence_m": 150, "active": true, "hold_nights": 2, "hold_confirmed": true}, "p_expected_version": 3}},
+          {"as": "oli", "fn": "hc_crew_setup_save", "args": {"p_request_key": "73e00000-0000-4000-8000-000000000228", "p_kind": "site", "p_row": {"id": "73c00000-0000-4000-8000-000000000001", "market": "ny", "kind": "base", "label": "Garage G", "address": "1 Test Garage Rd, Testville, NJ 07001", "can_prep": "yes", "fence_m": 150, "active": true, "hold_nights": 2, "hold_confirmed": true}, "p_expected_version": 4}},
+          {"as": "oli", "fn": "hc_crew_setup_save", "args": {"p_request_key": "73e00000-0000-4000-8000-000000000229", "p_kind": "site", "p_row": {"id": "73c00000-0000-4000-8000-000000000001", "market": "ny", "kind": "base", "label": "Garage G", "address": "1 Test Garage Rd, Testville, NJ 07001", "can_prep": "yes", "fence_m": 150, "active": true, "hold_nights": null, "opens_at": "07:00"}, "p_expected_version": 5}}
+        ]
+      },
+      "expected": {
+        "replies": [
+          {"error": "22023", "message": "New York is planned, so its base stays active. Turn planning off first."},
+          {"error": "22023", "message": "New York is planned, so its base stays active. Turn planning off first."},
+          {"error": "22023", "message": "New York is planned, so its base stays active. Turn planning off first."},
+          {"code": "done", "row": {"id": "73c00000-0000-4000-8000-000000000001", "address": "1 Test Garage Rd, Testville, NJ 07001", "geo_status": "confirmed", "hold_nights": 1, "hold_confirmed": true, "opens_at": null, "version": 3}},
+          {"code": "done", "row": {"hold_nights": 2, "hold_confirmed": false, "version": 4}},
+          {"code": "done", "row": {"hold_nights": 2, "hold_confirmed": true, "version": 5}},
+          {"code": "done", "row": {"hold_nights": null, "hold_confirmed": false, "opens_at": "07:00", "closes_at": null, "version": 6}}
         ]
       }
     },
@@ -4533,7 +5050,7 @@
     {"id": "MODE-05", "rule": "MODE", "about": "Only days whose inputs_md5 changed are written: a second run with nothing changed makes zero puts (or only same answers).", "topics": ["mode"], "packages": ["worker"], "input": {"extends": "sidd_week", "runs": 2}, "expected": {"second_run_written": 0}},
     {"id": "HCAPP-01", "rule": "HCAPP", "about": "Approve all clean days sends ONE call with only draft days whose red_count is 0 (amber is clean); approved, changed, frozen and red days are left out; p_confirm_red false.", "topics": [], "packages": ["hcapp"], "input": {"extends": "approved_week", "read_as": "oli"}, "expected": {"approve_all_call": {"p_days": [{"market": "ny", "day": "2026-11-29", "expected_version": 1}, {"market": "ny", "day": "2026-12-03", "expected_version": 1}], "p_confirm_red": false}}},
     {"id": "HCAPP-02", "rule": "HCAPP", "about": "A red day: the button asks \"Approve with N open question(s)?\" and, on yes, sends that day alone with p_confirm_red true.", "topics": [], "packages": ["hcapp"], "input": {"extends": "approved_week", "read_as": "oli", "tap": ["ny", "2026-12-01"]}, "expected": {"confirm_text": "Approve with 1 open question?", "call": {"p_days": [{"market": "ny", "day": "2026-12-01", "expected_version": 1}], "p_confirm_red": true}}},
-    {"id": "HCAPP-03", "rule": "HCAPP", "about": "Before 073 exists (PGRST202, function missing) the panel says \"Crew plan is not on the server yet\" and nothing breaks; with the crew_plan switch off there are no writes at all.", "topics": [], "packages": ["hcapp"], "input": {"rpc_missing": true, "switch_off_then": true}, "expected": {"panel_text": "Crew plan is not on the server yet", "writes_when_switch_off": 0}},
+    {"id": "HCAPP-03", "rule": "HCAPP", "about": "Before 073 exists (PGRST202, function missing) the panel says \"The crew plan is not switched on yet. Nothing to set up until then.\" (no migration number, no jargon) and nothing breaks; with the crew_plan switch off there are no writes at all.", "topics": [], "packages": ["hcapp"], "input": {"rpc_missing": true, "switch_off_then": true}, "expected": {"panel_text": "The crew plan is not switched on yet. Nothing to set up until then.", "writes_when_switch_off": 0}},
     {"id": "HCAPP-04", "rule": "HCAPP", "about": "Copy day as text and Copy Cy's days equal the STORED words, one line per row: \"<Dow Mon D>: <words>\". A stale or refused reply shows its message as is.", "topics": [], "packages": ["hcapp"], "input": {"extends": "approved_week", "read_as": "oli", "copy_helper": "73b00000-0000-4000-8000-000000000009"}, "expected": {"helper_text": "Mon Nov 30: 6:00 AM Cold storage B: pick up 50 boxes, 2 cars (Ana car 1, Cy car 2). Deliver to Client W at Test Pier, 1 Test Pier, New York, NY 10011.", "stale_message": "This changed since you looked. Nothing was saved."}},
     {
       "id": "GRANT-01",

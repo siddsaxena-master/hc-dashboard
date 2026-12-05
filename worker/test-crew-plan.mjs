@@ -20,13 +20,13 @@ let passed = 0;
 const pass = (m) => { passed++; console.log('PASS: ' + m); };
 
 // -- the contract file, pinned ---------------------------------------
-const VECTORS_SHA256 = '072030b2dfd165823149a0e0afd1523caf326323812896b68d987608e7745af1';
+const VECTORS_SHA256 = '76b7bbdc7bb6e164a42993ff81dbaae8546f05ed473f272aa9456804b85016e2';
 const rawVectors = readFileSync(new URL('./test-vectors/crew-plan-cases.json', import.meta.url));
 assert.equal(createHash('sha256').update(rawVectors).digest('hex'), VECTORS_SHA256, 'crew-plan-cases.json must be the pinned copy, byte for byte');
 const V = JSON.parse(rawVectors.toString('utf8'));
 const WORKER_CASES = V.cases.filter((c) => c.packages.includes('worker'));
 assert.equal(WORKER_CASES.length, 100, 'the contract lists 100 worker cases');
-pass('vectors file is the pinned copy (sha256 072030b2...), 100 worker cases');
+pass('vectors file is the pinned copy (sha256 76b7bbdc...), 100 worker cases');
 
 // The robot's own library (CREW_LIB), so the tests plan with exactly what
 // runCrewPlanScan passes (departureDestination included).
@@ -207,8 +207,10 @@ function checkPlan(id, plan, exp) {
     const clean = withRows.filter((d) => d.red_count === 0).map((d) => [d.market, d.day]);
     const red = withRows.filter((d) => d.red_count > 0).map((d) => [d.market, d.day]);
     assert.deepEqual(clean, exp.approve.clean_days, id + ': the clean days (Approve all clean days)');
-    assert.deepEqual(red, exp.approve.red_days, id + ': the red days (one tap each)');
-    if (exp.approve.taps !== undefined) assert.equal((clean.length ? 1 : 0) + red.length, exp.approve.taps, id + ': approve taps');
+    assert.deepEqual(red, exp.approve.red_days, id + ': the red days (each approved alone, with its double check)');
+    // Taps: one Approve all clean days, then Approve and Yes, approve on each red day. Calls: one per approve sent.
+    if (exp.approve.taps !== undefined) assert.equal((clean.length ? 1 : 0) + 2 * red.length, exp.approve.taps, id + ': approve taps');
+    if (exp.approve.calls !== undefined) assert.equal((clean.length ? 1 : 0) + red.length, exp.approve.calls, id + ': approve calls');
   }
 }
 function ownerBilled(state, task) {
