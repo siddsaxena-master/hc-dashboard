@@ -814,6 +814,36 @@ this feature; every message is an HC Field banner.
   secrets exist the scan reports "routing unavailable" and sends nothing but
   the once-a-day cannot-plan banner.
 
+## Delivery time keeps its email label (migration 076, LIVE 2026-12-11)
+
+APPLIED 2026-12-11 22:02:31 UTC (Sidd: "Yes, fix it"), sha1 fadf60f7, through
+the apply package `HC Secure Backups/tools/delivery/076` (APPLY-RUNBOOK-076.md:
+verify, backup, one-transaction apply, verify diff, probe). Function md5 after:
+d927a5e523f8916eae85f85fe8cb6d99.
+
+- The why: since 2026-12-10 the departure plan gives no extra hour to a
+  confirmed time with source 'owner' (a crew time typed in the app) and keeps
+  the hour for source 'email' (the customer's own time). 038 stamped 'owner'
+  on every save, so editing only the contact or the location of an emailed
+  time silently dropped the hour.
+- The rule (`migrations/076_delivery_request_keep_email_source.sql`, 038's
+  body plus one block): a CONFIRMED request whose source is exactly 'email'
+  keeps 'email' and its source_ref when the new window is the same words
+  (038's space collapse). A changed window, a requested request, any other
+  source, a clear, and 042's Accept (found through `pg_context` containing
+  `hc_decide_proposed_time(`) save 'owner' as before. An identical save is a
+  no-op; a real edit gets a fresh checked_at and set_by and drops notified_at.
+  The worker's "Delivery time confirmed" banner reads 'owner' rows only, so a
+  kept email row sends none.
+- Rehearse: `node rehearsal/run-076-delivery-request-keep-email-source-pglite.mjs <pglite dir>`
+  (28 scenarios; 038 is installed with CRLF to match the live text, and the
+  real 042 Accept runs). PGlite's C locale does not treat a no-break space as
+  a space; production does (checked 2026-12-11), so the window compare holds.
+- Rollback: `migrations/076_delivery_request_keep_email_source_rollback.sql`
+  (restores 038's text with LF, md5 60f33ba5; refuses anything but 076 or
+  038). NEVER apply 038 again after 076. The reserved 075 re-bodies this
+  function: it must be rebuilt on 076's text and carry the rule.
+
 ## Team roster edits from the phone (migration 043, LIVE 2026-09-14)
 
 APPLIED 2026-09-14 05:56 UTC via the SQL editor paste recipe (18,337 bytes,
