@@ -9,7 +9,7 @@
 // only inside the PDF, the order on file saying 3:30/4 PM.
 
 import assert from 'node:assert/strict';
-import { runProposalScan, runStillWaitingScan, runDeparturePlanScan, proposalTexts, linkedNoTimeReason, addressProposalsOn, addressPlaceWords, extractArrivalTimes, reconfirmAnswerFirstText } from './worker.js';
+import { runProposalScan, runStillWaitingScan, runDeparturePlanScan, proposalTexts, linkedNoTimeReason, addressProposalsOn, addressPlaceWords, extractArrivalTimes, reconfirmAnswerFirstText, crewArrivalFromEmail, CREW_LEAD_MINUTES } from './worker.js';
 
 let passed = 0;
 const pass = (m) => { passed++; console.log('PASS: ' + m); };
@@ -205,8 +205,11 @@ async function at(iso, fn) { Date.now = () => T(iso); try { return await fn(); }
     assert.equal(counts.proposed, 1);
     const p = h.proposals.get(54869);
     assert.equal(p.order_id, ORDER_ID);
-    assert.equal(p.proposed_arrive_at, '2026-09-12T18:00:00.000Z');
-    assert.equal(p.proposed_label, '2:00 PM');
+    // The run of show's '2:00 PM Branded Fresh Coconuts' is when the
+    // coconuts are wanted, so the crew time is one hour before it (Sidd,
+    // 2026-12-10): 1:00 PM, 17:00 UTC in September.
+    assert.equal(p.proposed_arrive_at, '2026-09-12T17:00:00.000Z');
+    assert.equal(p.proposed_label, '1:00 PM');
     assert.equal(p.evidence_where, 'attachment:Canelle-Walsh Timeline.pdf');
     assert.ok(!p.evidence_line.includes('@') && !/\d{3}[\s.-]\d{3}[\s.-]\d{4}/.test(p.evidence_line), p.evidence_line);
     assert.equal(p.on_file_window, 'As close to 3:30/4 PM as possible');
@@ -217,8 +220,8 @@ async function at(iso, fn) { Date.now = () => T(iso); try { return await fn(); }
     assert.equal(owner.payload.aps.alert.title, 'Time change? Canelle, Sat Sep 12');
     // The evidence line is cut at 90 characters by the extractor (the phone
     // number sat past that) and the email address inside it is masked.
-    assert.equal(owner.payload.aps.alert.body, 'A coordinator email says arrive 2:00 PM (PDF timeline: "2:00 PM Branded Fresh Coconuts: Hamptons Coconuts- Sidd Saxena / [email]"). On file: "As close to 3:30/4 PM as possible" (customer email, checked Sep 6). Open Needs you to Accept or Keep. Until you decide, the alarm uses 2:00 PM.');
-    assert.equal(manager.payload.aps.alert.body, 'A coordinator email says arrive 2:00 PM, on file As close to 3:30/4 PM as possible. Sidd decides in the app. Until then the alarm uses 2:00 PM.');
+    assert.equal(owner.payload.aps.alert.body, 'A coordinator email asks for 2:00 PM (PDF timeline: "2:00 PM Branded Fresh Coconuts: Hamptons Coconuts- Sidd Saxena / [email]"). Crew time, one hour before: 1:00 PM. On file: "As close to 3:30/4 PM as possible" (customer email, checked Sep 6). Open Needs you to Accept or Keep. Until you decide, the alarm uses 1:00 PM.');
+    assert.equal(manager.payload.aps.alert.body, 'A coordinator email asks for 2:00 PM, so crew time 1:00 PM, on file As close to 3:30/4 PM as possible. Sidd decides in the app. Until then the alarm uses 1:00 PM.');
     for (const q of posts) {
       assert.ok(!q.payload.tokens.includes('crew-token'), 'crew never hear an unconfirmed time');
       assert.equal(q.payload.headers.collapse_id, 'prop-54869');
@@ -232,7 +235,7 @@ async function at(iso, fn) { Date.now = () => T(iso); try { return await fn(); }
     assert.equal(again.artwork, null);
     assert.equal(h.calls.filter((c) => c.url.includes('order_artwork_proposals')).length, 0, 'zero artwork reads with the switch unset');
   } finally { h.restore(); }
-  pass('Thursday 1:20 PM: the 2:00 PM is read out of the PDF, stored as a proposal, and the owner and manager get their banners once; crew never');
+  pass('Thursday 1:20 PM: the 2:00 PM is read out of the PDF, proposed as a 1:00 PM crew time, and the owner and manager get their banners once; crew never');
 }
 // ── 2. A time that agrees with the on-file window makes no proposal ─
 {
@@ -284,19 +287,57 @@ async function at(iso, fn) { Date.now = () => T(iso); try { return await fn(); }
   const order = { ...ORDER, invoice_fulfillment: { read_status: 'complete', address: 'Pridwin Hotel, Shelter Island, NY, US' } };
   const h = harness({ orders: [order], plans: [plan], proposals: [{ intake_id: 54869, order_id: ORDER_ID, proposed_arrive_at: '2026-09-12T18:00:00+00:00', proposed_label: '2:00 PM', status: 'pending' }] });
   try {
-    await at('2026-09-12T13:05:00Z', () => runDeparturePlanScan(APPLE));
+    await at('2026-09-12T14:05:00Z', () => runDeparturePlanScan(APPLE));
     const stored = h.plans.get(ORDER_ID);
     assert.equal(stored.alt_arrive_at, '2026-09-12T18:00:00.000Z');
     assert.equal(stored.alt_intake_id, 54869);
     assert.equal(stored.arrive_at, '2026-09-12T19:30:00.000Z', 'the time on file is untouched');
-    assert.equal(stored.leave_by_at, '2026-09-12T13:25:00.000Z', 'leave-by now follows the earlier 2:00 PM');
-    // The alt-only change carried the late stamps: at 13:05 (20 min before the
+    // The coordinator time is a crew time (no cushion, Sidd 2026-12-10); the
+    // time on file came from the customer's email (source email) and keeps
+    // its hour: 3:30 PM less an hour is 2:30 PM, later than 2:00 PM.
+    assert.equal(stored.buffer_seconds, 3600, 'the email-sourced time on file keeps its hour');
+    assert.equal(stored.leave_by_at, '2026-09-12T14:25:00.000Z', 'leave-by now follows the earlier 2:00 PM');
+    // The alt-only change carried the late stamps: at 14:05 (20 min before the
     // new leave-by) nothing fires, and late_10 stays stamped rather than replaying.
     assert.ok(stored.alerts.late_10, 'late_10 carried across the alt change');
     const q = h.queuePosts();
     assert.equal(q.length, 0);
   } finally { h.restore(); }
   pass('the departure alarm follows the earlier undecided time; already-sent nags are carried, not replayed');
+}
+// ── 5a. The cushion beside an undecided time (Sidd, 2026-12-10) ─────
+// The coordinator time is a crew time (no cushion). The time on file keeps
+// its hour only when it is the customer's own time, and the EARLIER of the
+// two crew times wins: an invoice 3:30 PM is a 2:30 PM crew time, so a
+// 2:45 PM coordinator time does not move the leave-by; a time set in the
+// app at 3:30 PM is the crew time itself, so a 2:45 PM coordinator time does.
+{
+  const APPLE = { ...ENV, APPLE_MAPS_KEY_ID: 'k', APPLE_MAPS_TEAM_ID: 't', APPLE_MAPS_PRIVATE_KEY: 'x' };
+  const plan = {
+    order_id: ORDER_ID, plan_date: '2026-09-12', market: 'ny', state: 'planned', window_text: '3:30 PM',
+    arrive_source: 'invoice_window', arrive_kind: 'exact', arrive_at: '2026-09-12T19:30:00+00:00', alt_arrive_at: null,
+    origin_kind: 'garage', origin_lat: 40.586659, origin_lng: -74.323824, origin_label: 'NJ garage',
+    dest_source: 'invoice', dest_address: 'Pridwin Hotel, Shelter Island, NY, US', dest_lat: 41.0879, dest_lng: -72.3593,
+    drive_seconds: 11100, static_seconds: 10000, distance_meters: 186700, has_ferry: true, route_source: 'apple_maps', route_error: null,
+    buffer_seconds: 3600, ferry_seconds: 1800, leave_by_at: '2026-09-12T14:55:00+00:00', movement: 'nobody',
+    silenced_at: null, alerts: {}, computed_at: '2026-09-12T11:00:00+00:00',
+  };
+  const alt = [{ intake_id: 54870, order_id: ORDER_ID, proposed_arrive_at: '2026-09-12T18:45:00+00:00', proposed_label: '2:45 PM', status: 'pending' }];
+  const cases = [
+    { name: 'invoice 3:30 PM beside a 2:45 PM coordinator time', order: { ...ORDER, delivery_request: null, invoice_fulfillment: { read_status: 'complete', address: 'Pridwin Hotel, Shelter Island, NY, US', delivery_window: '3:30 PM' } }, row: plan, buffer: 3600, leave: '2026-09-12T14:55:00.000Z' },
+    { name: 'app 3:30 PM beside a 2:45 PM coordinator time', order: { ...ORDER, delivery_request: { date: '2026-09-12', window: '3:30 PM', status: 'confirmed', source: 'owner', checked_at: '2026-09-11T13:52:00Z' }, invoice_fulfillment: { read_status: 'complete', address: 'Pridwin Hotel, Shelter Island, NY, US' } }, row: { ...plan, arrive_source: 'delivery_request' }, buffer: 0, leave: '2026-09-12T15:10:00.000Z' },
+  ];
+  for (const c of cases) {
+    const h = harness({ orders: [c.order], plans: [c.row], proposals: alt });
+    try {
+      await at('2026-09-12T12:00:00Z', () => runDeparturePlanScan(APPLE));
+      const stored = h.plans.get(ORDER_ID);
+      assert.equal(stored.alt_arrive_at, '2026-09-12T18:45:00.000Z', c.name);
+      assert.equal(stored.buffer_seconds, c.buffer, c.name);
+      assert.equal(stored.leave_by_at, c.leave, c.name);
+    } finally { h.restore(); }
+  }
+  pass('the cushion beside an undecided time: the earlier of the two crew times wins');
 }
 // ── 6. Still waiting: cadence, quiet hours, owner only, retirement ──
 {
@@ -847,7 +888,7 @@ const addressPosts = (h) => h.queuePosts().filter((q) => q.payload.body.kind ===
   let h = harness({ intakes: [intakeRow()], intakeColumnsMissing: true });
   try {
     const counts = await at('2026-09-10T17:20:00Z', () => runProposalScan(ENV));
-    assert.equal(counts.proposed, 1); assert.equal(h.proposals.get(54869).proposed_label, '2:00 PM');
+    assert.equal(counts.proposed, 1); assert.equal(h.proposals.get(54869).proposed_label, '1:00 PM');
     const reads = h.calls.filter((c) => c.method === 'GET' && c.url.includes('/intake_messages?'));
     assert.equal(reads.length, 2, 'one wide read, one narrow retry');
     assert.ok(reads[0].url.includes('replayed_at,address_scanned_at')); assert.ok(!reads[1].url.includes('replayed_at') && !reads[1].url.includes('address_scanned_at'));
@@ -1113,21 +1154,23 @@ const addressPosts = (h) => h.queuePosts().filter((q) => q.payload.body.kind ===
   const sentRow = (extra = {}) => ({ id: 2, order_id: SUGANO_ID, status: 'changed', sent_conversation_id: 'conv-sugano', reply_intake_id: null, body: sentBody, ...extra });
   const ENV_RECONFIRM = { ...ENV, RECONFIRM_MODE: 'auto' };
   const NOW = '2026-09-21T13:35:00Z';
-  // The thread match: one proposal, 1:15 PM, the answered line as evidence, one owner and one manager banner.
+  // The thread match: one proposal, 12:15 PM (her 1:15 PM answer, one hour
+  // earlier: Sidd 2026-12-10, every email time), the answered line as
+  // evidence, one owner and one manager banner.
   let h = harness({ intakes: [suganoIntake()], reconfirmations: [sentRow()] });
   try {
     const counts = await at(NOW, () => runProposalScan(ENV_RECONFIRM));
     assert.equal(counts.proposed, 1); assert.equal(counts.noTime, 0);
     const p = h.proposals.get(68785);
-    assert.equal(p.order_id, SUGANO_ID); assert.equal(p.proposed_label, '1:15 PM');
-    assert.equal(p.proposed_arrive_at, '2026-09-23T17:15:00.000Z');
+    assert.equal(p.order_id, SUGANO_ID); assert.equal(p.proposed_label, '12:15 PM');
+    assert.equal(p.proposed_arrive_at, '2026-09-23T16:15:00.000Z');
     assert.equal(p.evidence_line, 'Delivery: Wednesday, September 23, arrival time: 1:15pm - 1:30pm'); assert.equal(p.evidence_where, 'body');
     assert.equal(p.on_file_window, null);
     const posts = h.queuePosts();
     assert.equal(posts.length, 2);
     const owner = posts.find((q) => q.payload.tokens.includes('owner-token'));
     assert.equal(owner.payload.aps.alert.title, 'Time change? Sugano, Wed Sep 23');
-    assert.equal(owner.payload.aps.alert.body, 'A coordinator email says arrive 1:15 PM (email: "Delivery: Wednesday, September 23, arrival time: 1:15pm - 1:30pm"). On file: no clock time. Open Needs you to Accept or Keep. Until you decide, the alarm uses 1:15 PM.');
+    assert.equal(owner.payload.aps.alert.body, 'A coordinator email asks for 1:15 PM (email: "Delivery: Wednesday, September 23, arrival time: 1:15pm - 1:30pm"). Crew time, one hour before: 12:15 PM. On file: no clock time. Open Needs you to Accept or Keep. Until you decide, the alarm uses 12:15 PM.');
     for (const q of posts) { assert.ok(!q.payload.aps.alert.body.includes('555'), 'no phone in a banner'); assert.equal(q.payload.body.kind, 'time_change'); }
     assert.equal(h.intakes.get(68785).error_detail, null, 'never marked linked_no_time');
     // One bounded read of the sent rows, by the orders in hand, with the body.
@@ -1140,7 +1183,7 @@ const addressPosts = (h) => h.queuePosts().filter((q) => q.payload.body.kind ===
   h = harness({ intakes: [suganoIntake({ conversation_id: null })], reconfirmations: [sentRow({ reply_intake_id: 68785 })] });
   try {
     const counts = await at(NOW, () => runProposalScan(ENV_RECONFIRM));
-    assert.equal(counts.proposed, 1); assert.equal(h.proposals.get(68785).proposed_label, '1:15 PM');
+    assert.equal(counts.proposed, 1); assert.equal(h.proposals.get(68785).proposed_label, '12:15 PM');
   } finally { h.restore(); }
   // The bug as it stood, and the narrow rule: the same email with no sent
   // row on its thread (another conversation, or none at all) is read as
@@ -1172,7 +1215,7 @@ const addressPosts = (h) => h.queuePosts().filter((q) => q.payload.body.kind ===
     const counts = await at(NOW, () => runProposalScan(ENV_RECONFIRM));
     assert.equal(counts.proposed, 0); assert.equal(counts.noTime, 1); assert.ok(!h.proposals.has(68785));
   } finally { h.restore(); }
-  pass('Allie (2026-09-21): a time typed over "please tell us" inside the quoted bullets makes the 1:15 PM Time change? proposal with the answered line as evidence (thread match, or the reply link), one read of the sent rows; no sent row on the thread, mode off, or an untouched quote reads as before (Coordinator email, no proposal)');
+  pass('Allie (2026-09-21): a time typed over "please tell us" inside the quoted bullets makes a Time change? proposal for 12:15 PM (her 1:15 PM, one hour earlier) with the answered line as evidence (thread match, or the reply link), one read of the sent rows; no sent row on the thread, mode off, or an untouched quote reads as before (Coordinator email, no proposal)');
 
   // ── 26. The reply's own words beat the quoted answers ──────────────
   // Review finding (2026-09-21): the answered lines went ahead of the
@@ -1193,7 +1236,7 @@ const addressPosts = (h) => h.queuePosts().filter((q) => q.payload.body.kind ===
   h = harness({ intakes: [suganoIntake({ raw_text: topAndBullet })], reconfirmations: [sentRow()] });
   try {
     const counts = await at(NOW, () => runProposalScan(ENV_RECONFIRM));
-    assert.equal(counts.proposed, 1); assert.equal(h.proposals.get(68785).proposed_label, '2:00 PM');
+    assert.equal(counts.proposed, 1); assert.equal(h.proposals.get(68785).proposed_label, '1:00 PM', 'her 2pm delivery, crew one hour before');
     assert.equal(h.proposals.get(68785).evidence_line, 'Actually, can we do 2pm for the delivery? Details below too.');
   } finally { h.restore(); }
   // The second reply, Outlook: her From: block over the first reply. The
@@ -1210,11 +1253,11 @@ const addressPosts = (h) => h.queuePosts().filter((q) => q.payload.body.kind ===
   try {
     const counts = await at(LATER, () => runProposalScan(ENV_RECONFIRM));
     assert.equal(counts.proposed, 1); assert.equal(counts.noTime, 0);
-    assert.equal(h.proposals.get(68786).proposed_label, '2:00 PM', 'the fresh 2pm, never the quoted 1:15');
+    assert.equal(h.proposals.get(68786).proposed_label, '1:00 PM', 'the fresh 2pm (crew one hour before), never the quoted 1:15');
     assert.equal(h.proposals.get(68786).evidence_line, 'Sorry, can the delivery be 2pm instead?');
     assert.equal(h.proposals.get(68785).status, 'superseded'); assert.equal(h.proposals.get(68785).decided_via, 'newer_email');
     const owner = h.queuePosts().find((q) => q.payload.tokens.includes('owner-token'));
-    assert.ok(owner.payload.aps.alert.body.startsWith('A coordinator email says arrive 2:00 PM'), owner.payload.aps.alert.body);
+    assert.ok(owner.payload.aps.alert.body.startsWith('A coordinator email asks for 2:00 PM'), owner.payload.aps.alert.body);
   } finally { h.restore(); }
   // The second reply, Gmail: "Perfect, thank you!" over the first reply
   // (in the live chain the reply scan confirms and dismisses it first;
@@ -1230,7 +1273,109 @@ const addressPosts = (h) => h.queuePosts().filter((q) => q.payload.body.kind ===
     assert.equal(h.proposals.get(68785).status, 'pending', 'the first reply\'s proposal stands');
     assert.ok(h.queuePosts().every((q) => q.payload.body.kind !== 'time_change'), 'no second Time change? banner');
   } finally { h.restore(); }
-  pass('the reply\'s own words first: a 2pm at the top beats a 1:15 typed in the bullet; a second reply on the thread (Outlook From: block, Gmail wrote: line) never re-proposes the first reply\'s 1:15 PM: "2pm instead" proposes 2:00 PM and retires the 1:15 row as newer_email, "Perfect, thank you!" proposes nothing and leaves it pending');
+  pass('the reply\'s own words first: a 2pm at the top beats a 1:15 typed in the bullet; a second reply on the thread (Outlook From: block, Gmail wrote: line) never re-proposes the first reply\'s 1:15 PM: "2pm instead" proposes a 1:00 PM crew time and retires the 1:15 row as newer_email, "Perfect, thank you!" proposes nothing and leaves it pending');
+}
+
+// ── 28. The crew comes one hour before the customer's time ──────────
+// Sidd, 2026-12-10: a customer asked for her Dec 11 coconuts at 1pm and
+// he set 12:00 PM by hand, his rule for every job (the client's time minus
+// 60 minutes). Every time read out of an email is proposed one hour
+// earlier (crewArrivalFromEmail), a planner's vendor slot, load in or
+// setup time included (Sidd, 2026-12-10: 'No, move every time 1 hour
+// earlier'). All names, emails and ids are made up.
+{
+  const c = (hh, mm) => crewArrivalFromEmail({ hh, mm });
+  assert.equal(CREW_LEAD_MINUTES, 60);
+  assert.deepEqual(c(13, 0, false), { hh: 12, mm: 0, label: '12:00 PM', asked: '1:00 PM' });
+  assert.deepEqual(c(12, 15, false), { hh: 11, mm: 15, label: '11:15 AM', asked: '12:15 PM' });
+  assert.deepEqual(c(1, 0, false), { hh: 0, mm: 0, label: '12:00 AM', asked: '1:00 AM' });
+  assert.deepEqual(c(0, 30, false), { hh: 0, mm: 30, label: '12:30 AM', asked: null }, 'never moved to the day before');
+  assert.deepEqual(crewArrivalFromEmail({ hh: 14, mm: 0, slot: true }), { hh: 13, mm: 0, label: '1:00 PM', asked: '2:00 PM' }, 'no time stays as written, an old slot flag included');
+  assert.equal(crewArrivalFromEmail(null), null);
+  assert.equal(crewArrivalFromEmail({ hh: '13', mm: 0 }), null);
+  // Every kind of email time, the crew time one hour before it; the
+  // extractor no longer marks any time as a slot.
+  const crew = (t) => extractArrivalTimes(t).map((x) => [x.label, crewArrivalFromEmail(x).label, 'slot' in x]);
+  assert.deepEqual(crew('Hi! Can you deliver at 1pm?'), [['1:00 PM', '12:00 PM', false]]);
+  assert.deepEqual(crew('Please deliver by 2 PM'), [['2:00 PM', '1:00 PM', false]]);
+  assert.deepEqual(crew('Delivery time:\n1:00 PM'), [['1:00 PM', '12:00 PM', false]]);
+  assert.deepEqual(crew('Vendor arrival is 11:00 AM at the loading dock.'), [['11:00 AM', '10:00 AM', false]]);
+  assert.deepEqual(crew('Load in:\n9:00 AM'), [['9:00 AM', '8:00 AM', false]]);
+  assert.deepEqual(crew('Setup at 10am, coconuts served at noon'), [['10:00 AM', '9:00 AM', false]]);
+  assert.deepEqual(crew('Confirming Hamptons Coconuts arrival 3:30 PM Saturday'), [['3:30 PM', '2:30 PM', false]]);
+  assert.deepEqual(crew('• Delivery: Wednesday, September 23, arrival time: 1:15pm - 1:30pm'), [['1:15 PM', '12:15 PM', false]]);
+  assert.deepEqual(crew('Vendor load in is 11am.\nPlease deliver the coconuts at 1pm.'), [['1:00 PM', '12:00 PM', false], ['11:00 AM', '10:00 AM', false]]);
+  pass('crew time: every email time, a delivery, vendor arrival, load in, setup or reconfirmation arrival time alike, is a crew time one hour earlier; nothing before midnight');
+
+  const RILEY_ID = 'aaaaaaaa-1111-4aaa-8aaa-aaaaaaaaaaaa';
+  const riley = (dr) => ({ id: RILEY_ID, client_name: 'Riley Hartman', client_email: 'riley@example.invalid', market: 'ny', venue: 'Example Loft', delivery_notes: '100 Example St, New York, NY 10001', delivery_at_utc: '2026-12-11T00:00:00+00:00', stage: 'invoiced', delivery_request: dr });
+  const OWNER_NOON = { date: '2026-12-11', window: '12:00 PM', status: 'confirmed', source: 'owner', checked_at: '2026-12-10T22:58:51.000Z' };
+  const REPLY = 'Hi Sidd! Can you have them delivered at 1pm?\r\n\r\nOn Mon, Nov 23, 2026 at 8:28 PM Sidd <sidd@example.invalid> wrote:\r\n> Sounds good';
+  const row = (order, raw, extra = {}) => intakeRow({ id: 91001, subject: 'Re: Coconuts for Friday', raw_text: raw, order_id: RILEY_ID, orders: order, created_at: '2026-12-10T23:30:00+00:00', ...extra });
+  const NOW = '2026-12-10T23:35:00Z';
+  // (a) Her case after Sidd set 12:00 PM: her '1pm' email agrees. No Time change?.
+  let h = harness({ intakes: [row(riley(OWNER_NOON), REPLY)] });
+  try {
+    const counts = await at(NOW, () => runProposalScan(ENV));
+    assert.equal(counts.agree, 1); assert.equal(counts.proposed, 0);
+    assert.equal(h.proposals.size, 0); assert.equal(h.queuePosts().length, 0, 'no banner: 1pm asked, 12:00 PM on file');
+  } finally { h.restore(); }
+  // (b) Nothing on file: the proposal is 12:00 PM, the evidence is her own
+  // line, and the banner says both times.
+  h = harness({ intakes: [row(riley(null), REPLY)] });
+  try {
+    const counts = await at(NOW, () => runProposalScan(ENV));
+    assert.equal(counts.proposed, 1);
+    const p = h.proposals.get(91001);
+    assert.equal(p.proposed_label, '12:00 PM');
+    assert.equal(p.proposed_arrive_at, '2026-12-11T17:00:00.000Z', '12:00 PM New York in December');
+    assert.equal(p.evidence_line, 'Hi Sidd! Can you have them delivered at 1pm?');
+    const owner = h.queuePosts().find((q) => q.payload.tokens.includes('owner-token'));
+    const manager = h.queuePosts().find((q) => q.payload.tokens.includes('manager-token'));
+    assert.ok(owner.payload.aps.alert.body.startsWith('A coordinator email asks for 1:00 PM (email: "Hi Sidd! Can you have them delivered at 1pm?"). Crew time, one hour before: 12:00 PM. On file: '), owner.payload.aps.alert.body);
+    assert.ok(owner.payload.aps.alert.body.endsWith('Until you decide, the alarm uses 12:00 PM.'), owner.payload.aps.alert.body);
+    assert.ok(manager.payload.aps.alert.body.startsWith('A coordinator email asks for 1:00 PM, so crew time 12:00 PM, on file '), manager.payload.aps.alert.body);
+    assert.equal(owner.payload.body.proposed_label, '12:00 PM');
+    assert.ok(!h.queuePosts().some((q) => q.payload.tokens.includes('crew-token')));
+  } finally { h.restore(); }
+  // (c) She moves it to 2pm after the 12:00 PM was set: a 1:00 PM crew time is proposed.
+  h = harness({ intakes: [row(riley(OWNER_NOON), 'Actually can we push the delivery to 2pm?')] });
+  try {
+    const counts = await at(NOW, () => runProposalScan(ENV));
+    assert.equal(counts.proposed, 1);
+    assert.equal(h.proposals.get(91001).proposed_label, '1:00 PM');
+    assert.equal(h.proposals.get(91001).proposed_arrive_at, '2026-12-11T18:00:00.000Z');
+  } finally { h.restore(); }
+  // (d) A planner's vendor slot moves one hour earlier too (Sidd, 2026-12-10).
+  h = harness({ intakes: [row(riley(null), 'Vendor arrival is 11:00 AM at the loading dock.')] });
+  try {
+    const counts = await at(NOW, () => runProposalScan(ENV));
+    assert.equal(counts.proposed, 1);
+    assert.equal(h.proposals.get(91001).proposed_label, '10:00 AM');
+    assert.equal(h.proposals.get(91001).proposed_arrive_at, '2026-12-11T15:00:00.000Z');
+    const owner = h.queuePosts().find((q) => q.payload.tokens.includes('owner-token'));
+    assert.ok(owner.payload.aps.alert.body.startsWith('A coordinator email asks for 11:00 AM (email: "Vendor arrival is 11:00 AM at the loading dock."). Crew time, one hour before: 10:00 AM.'), owner.payload.aps.alert.body);
+  } finally { h.restore(); }
+  // (f) A time copied from the customer's email by hand (source email) is
+  // the customer's own: her email saying the same 1pm agrees (no banner),
+  // a different one proposes the crew time.
+  const EMAIL_ONE = { date: '2026-12-11', window: '1:00 PM', status: 'confirmed', source: 'email', checked_at: '2026-12-09T15:00:00.000Z' };
+  h = harness({ intakes: [row(riley(EMAIL_ONE), REPLY)] });
+  try {
+    const counts = await at(NOW, () => runProposalScan(ENV));
+    assert.equal(counts.agree, 1); assert.equal(counts.proposed, 0); assert.equal(h.queuePosts().length, 0);
+  } finally { h.restore(); }
+  h = harness({ intakes: [row(riley(EMAIL_ONE), 'Actually can we push the delivery to 3pm?')] });
+  try {
+    const counts = await at(NOW, () => runProposalScan(ENV));
+    assert.equal(counts.proposed, 1);
+    assert.equal(h.proposals.get(91001).proposed_label, '2:00 PM');
+  } finally { h.restore(); }
+  // (e) The asked time prints only when it is a clock label; anything else gets the old wording.
+  const odd = proposalTexts('time_change', ORDER, { day: '2026-09-12', label: '12:00 PM', asked: '1pm, gate 4417', onFileText: '' });
+  assert.ok(odd.body.startsWith('A coordinator email says arrive 12:00 PM'), odd.body);
+  assert.ok(!odd.body.includes('4417') && !odd.managerBody.includes('4417'));
+  pass('Riley (the Dec 11 job that raised it): her "delivered at 1pm" agrees with the 12:00 PM on file (no banner); with nothing on file it proposes 12:00 PM and says both times; "push to 2pm" proposes 1:00 PM; a vendor arrival moves one hour earlier too; a 1pm copied by hand from her email agrees with her 1pm; a non-clock asked time is never printed');
 }
 
 console.log(`\nPASS: ${passed} proposal checks. No network, no database, no phone.`);

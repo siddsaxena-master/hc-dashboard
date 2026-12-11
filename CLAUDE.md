@@ -737,6 +737,33 @@ this feature; every message is an HC Field banner.
   verify with ONE real Shelter Island call after the key lands.
 - Cadence: hourly from 30 h out, every 15 min inside 3 h to leave-by, every
   5 min inside the last hour or once departed. Buffers 60 min + 30 min ferry.
+  Since 2026-12-10 (Sidd: "we already added the 1 hour buffer to the
+  delivery time so you dont need that 1 hr buffer on the drive time"):
+  `departureBufferSeconds` gives NO cushion to a confirmed time set in the
+  app (delivery_request source 'owner', already one hour before the
+  customer's time) and keeps the hour for a time copied from the
+  customer's email by hand (source 'email'), for the invoice's own window
+  and for anything unknown. An undecided coordinator time (042) is a crew
+  time and gets none; the alarm uses the earlier crew time. The 30 minute
+  ferry allowance is unchanged. row.buffer_seconds records it (0 or 3600)
+  and HC Field build 45 prints the cushion words from it; build 44 still
+  prints '+ 1h buffer' on every row until build 45. The worker's own
+  banners and day-before lines print '+1h buffer' only when the leave-by
+  really carries it (`cushionApplied`: a row with the hour whose time on
+  file, not an earlier coordinator time, sets the alarm; a row written
+  before the change, with no buffer_seconds, counts as the hour).
+  `planAlarmMs` is the crew time the alarm uses, and the alt line names
+  it. Inside the scan the alarm time is kept on the time-on-file clock (a
+  coordinator time counts with the row's cushion added back), so the
+  missed and late stages read one unit.
+  Every time read out of an email becomes a crew time ONE HOUR EARLIER
+  (`crewArrivalFromEmail`, CREW_LEAD_MINUTES 60): a delivery or serving
+  time, a vendor arrival, load in or setup slot, and the answer to the
+  reconfirmation email's 'arrival time' alike (Sidd, 2026-12-10: "No,
+  move every time 1 hour earlier"); a time before 1:00 AM stays as
+  written. The proposal scan compares like with like: an app time (source
+  owner) meets the crew time, a time copied from the customer's email by
+  hand (source email) meets the email's own time.
 - Stages and stamps (`order_departures.alerts`): heads_up (60 min before),
   leave_now (inside 5 min), late_10/30/60/120/180, moving_no_pickup,
   running_late (departed, ETA 15+ min late, repeated only when the ETA moves

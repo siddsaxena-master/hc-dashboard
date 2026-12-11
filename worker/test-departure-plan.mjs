@@ -20,7 +20,8 @@ import {
   departureQueueId, cardStatus, departureCard, cardJobTag, buildLiveActivityContentState,
   routeSanity, extractArrivalTimes, windowsConflict, pushBodyByteCap,
   departureAlertTexts, onShiftLine, dayBeforeLines, stripDateShapes,
-  DEPARTURE_BUFFER_SECONDS, FERRY_QUEUE_SECONDS, ROUTE_CALLS_PER_TICK_MAX,
+  DEPARTURE_BUFFER_SECONDS, FERRY_QUEUE_SECONDS, ROUTE_CALLS_PER_TICK_MAX, departureBufferSeconds,
+  cushionApplied, planAlarmMs,
 } from './worker.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -113,6 +114,20 @@ assert.equal(leaveByMs({ arriveAtMs: T('2026-09-12T19:30:00Z'), driveSeconds: Na
 assert.equal(leaveByMs({ arriveAtMs: T('2026-09-12T19:30:00Z'), driveSeconds: -5, hasFerry: true }), null);
 assert.equal(DEPARTURE_BUFFER_SECONDS, 3600); assert.equal(FERRY_QUEUE_SECONDS, 1800); assert.equal(ROUTE_CALLS_PER_TICK_MAX, 5);
 pass('leaveByMs: arrival minus drive minus 1h minus 30m ferry, floored to the minute; bad inputs are null');
+// The cushion (Sidd, 2026-12-10): none for a time set in the app (the crew's
+// time, already one hour before the customer's); an hour for the customer's
+// own time (copied from an email by hand, or the invoice's window); an hour
+// for anything unknown (the safe side).
+assert.equal(departureBufferSeconds('delivery_request', 'owner'), 0);
+assert.equal(departureBufferSeconds('delivery_request', 'email'), 3600);
+assert.equal(departureBufferSeconds('delivery_request', undefined), 3600);
+assert.equal(departureBufferSeconds('delivery_request', 'Owner'), 3600);
+assert.equal(departureBufferSeconds('invoice_window', 'owner'), 3600);
+assert.equal(departureBufferSeconds('invoice_window', null), 3600);
+assert.equal(departureBufferSeconds('none', 'owner'), 3600);
+assert.equal(departureBufferSeconds(undefined, undefined), 3600);
+assert.equal(leaveByMs({ arriveAtMs: T('2026-12-11T17:00:00Z'), driveSeconds: 5149, hasFerry: false, bufferSeconds: departureBufferSeconds('delivery_request', 'owner') }), T('2026-12-11T15:34:00Z'));
+pass("departureBufferSeconds: no cushion for a time set in the app, an hour for the customer's own time (a 12:00 PM app time less 1h 26m is 10:34 AM)");
 
 // ── 6. refreshDue ───────────────────────────────────────────────────
 const arrive = T('2026-09-12T19:30:00Z');
@@ -415,7 +430,7 @@ assert.equal(t.body, "Jayden Martin tapped 'Left the garage with the boxes' at 1
 t = departureAlertTexts(PLAN, ORDER, { ...NOBODY, stage: 'crew_ack', ack: { kind: 'on_my_way', name: 'Jayden Martin', atIso: '2026-09-12T16:14:00Z' } });
 assert.equal(t.title, 'Jayden is on it: Canelle / Pridwin');
 t = departureAlertTexts({ ...PLAN, alt_arrive_at: '2026-09-12T18:00:00.000Z' }, ORDER, { ...NOBODY, stage: 'heads_up', minutesToLeave: 60, nowMs: now, unsilencedByTimeChange: true, multiStop: 2 });
-assert.ok(t.body.includes('\nUnconfirmed: a coordinator email says 2:00 PM (on file As close to 3:30/4 PM as possible). This alarm uses 2:00 PM. Open Needs you to Accept or Keep.'));
+assert.ok(t.body.includes('\nUnconfirmed: crew time 2:00 PM from a coordinator email (on file As close to 3:30/4 PM as possible). This alarm uses 2:00 PM. Open Needs you to Accept or Keep.'), t.body);
 assert.ok(t.body.includes('\n2 stops in NY today: each leave-by assumes it is the only stop.'));
 assert.ok(t.body.endsWith('\nAlerts un-silenced: the time changed.'));
 t = departureAlertTexts({ ...PLAN, state: 'no_route', route_source: 'none', route_error: '403: key missing' }, ORDER, { ...NOBODY, stage: 'cannot_plan' });
@@ -455,13 +470,13 @@ assert.deepEqual(db.manageBody.split('\n').slice(1), [
   '• AM OR PM? Dana Ruiz · Topping Rose, Bridgehampton · window "7" has no AM or PM, so no leave-by and no alerts until you settle it in Needs you.',
   '• NO ADDRESS: Priya Shah (venue: 45 Ocean Ave, incomplete) · add the full shipping address on the invoice.',
   "• NO DRIVE TIME: Tom Baker · Gurney's, Montauk · Apple Maps routing failed (403: API not enabled). Leave-by unknown.",
-  "• UNDECIDED EMAIL about tomorrow: Canelle, a coordinator email says 2:00 PM, on file 3:30/4 PM. Tomorrow's alarm uses 2:00 PM until you decide (Needs you).",
+  "• UNDECIDED EMAIL about tomorrow: Canelle, crew time 2:00 PM from a coordinator email, on file 3:30/4 PM. Tomorrow's alarm uses the earlier crew time until you decide (Needs you).",
   '• UNREAD EMAIL about tomorrow: Marcus Lee, coordinator PDF read, no arrival time found. Open it in Outlook.',
   '• No alerts reach: Jayden Martin (phone not registered; ask them to open HC Field and allow notifications).',
 ]);
 assert.equal(db.teamBody, '• Abigail Canelle · Pridwin Hotel, Shelter Island, NY · arrive 3:30 PM · leave NJ garage by 10:55 AM (3h 05m incl. ferry + 1h buffer) · 100 coconuts: brand and box them TODAY (Fri)');
 const alt = dayBeforeLines('ny', [ORDER], new Map([[ORDER.id, { ...PLAN, alt_arrive_at: '2026-09-12T18:00:00.000Z', leave_by_at: '2026-09-12T13:25:00.000Z' }]]), [], [], [], { day: '2026-09-12' });
-assert.ok(alt.teamBody.endsWith(' · time not final (a coordinator email says 2:00 PM, Sidd is deciding); the alarm uses 9:25 AM'));
+assert.ok(alt.teamBody.endsWith(' · time not final (crew time 2:00 PM from a coordinator email, Sidd is deciding); the alarm uses 9:25 AM'), alt.teamBody);
 const many = dayBeforeLines('ny', Array.from({ length: 15 }, (_, i) => ({ id: 'm' + i, client_name: 'Client Number ' + i, venue: 'Some Long Venue Name ' + i + ', Southampton, NY', coconuts_qty: 100 })),
   new Map(Array.from({ length: 15 }, (_, i) => ['m' + i, { ...PLAN, dest_address: 'Some Long Venue Name ' + i + ', Southampton, NY' }])), [], [], [], { day: '2026-09-12' });
 assert.ok(enc.encode(many.manageBody).length <= 1500 && many.manageBody.includes('… plus'), many.manageBody.length);
@@ -469,5 +484,59 @@ assert.ok(enc.encode(many.teamBody).length <= 1500);
 assert.ok(many.manageBody.includes('15 stops in NY tomorrow') || many.manageBody.includes('… plus'));
 for (const text of [db.manageBody, db.teamBody]) { assert.ok(!text.includes('@')); assert.ok(!text.includes('$')); }
 pass('dayBeforeLines: the manage body byte for byte, the crew body, the alt-time crew line, the 1,500-byte cap');
+
+// ── 15d. No '+1h buffer' words when the leave-by carries no hour ───
+// Sidd, 2026-12-10: "we already added the 1 hour buffer to the delivery
+// time so you dont need that 1 hr buffer on the drive time". A time set in
+// the app (buffer_seconds 0) and an earlier coordinator time (a crew time)
+// print the drive alone; the 30 minute ferry stays. The Dec 11 job that
+// raised it: 12:00 PM set in the app, 1h 07m from the NJ garage, leave 10:53 AM.
+{
+  const appJob = {
+    plan_date: '2026-12-11', market: 'ny', state: 'planned', buffer_seconds: 0,
+    arrive_at: '2026-12-11T17:00:00.000Z', leave_by_at: '2026-12-11T15:53:00.000Z',
+    drive_seconds: 4020, has_ferry: false, origin_label: 'NJ garage',
+    dest_address: 'Example Loft, New York, NY', window_text: '12:00 PM', venue: 'Example Loft',
+  };
+  const riley = { id: 'aaaaaaaa-1111-4aaa-8aaa-aaaaaaaaaaaa', client_name: 'Riley Hartman', venue: 'Example Loft', coconuts_qty: 45, stage: 'invoiced' };
+  assert.equal(cushionApplied(appJob), false);
+  assert.equal(planAlarmMs(appJob), T('2026-12-11T17:00:00.000Z'));
+  let h = departureAlertTexts(appJob, riley, { ...NOBODY, stage: 'heads_up', minutesToLeave: 60, nowMs: T('2026-12-11T14:53:00Z') });
+  assert.ok(h.body.startsWith('Leave NJ garage by 10:53 AM to arrive 12:00 PM. 1h 07m with traffic. On shift (NY)'), h.body);
+  const d = dayBeforeLines('ny', [riley], new Map([[riley.id, appJob]]), [], [], [], { day: '2026-12-11' });
+  assert.ok(d.manageBody.includes('leave NJ garage by 10:53 AM (1h 07m predicted traffic) · 45 coconuts'), d.manageBody);
+  assert.ok(d.teamBody.includes('leave NJ garage by 10:53 AM (1h 07m) · 45 coconuts'), d.teamBody);
+  for (const s of [h.body, d.manageBody, d.teamBody]) assert.ok(!s.includes('buffer'), s);
+  // A ferry job set in the app keeps its ferry words, never the hour.
+  const ferryApp = { ...PLAN, buffer_seconds: 0, leave_by_at: '2026-09-12T15:55:00.000Z' };
+  h = departureAlertTexts(ferryApp, ORDER, { ...NOBODY, stage: 'heads_up', minutesToLeave: 60, nowMs: T('2026-09-12T14:55:00Z') });
+  assert.ok(h.body.includes('. 3h 05m with traffic incl. ferry, +30m ferry. '), h.body);
+  const df = dayBeforeLines('ny', [ORDER], new Map([[ORDER.id, ferryApp]]), [], [], [], { day: '2026-09-12' });
+  assert.ok(df.manageBody.includes('(3h 05m predicted traffic incl. ferry, +30m ferry)'), df.manageBody);
+  assert.ok(df.teamBody.includes('(3h 05m incl. ferry)'), df.teamBody);
+  // The customer's own time (buffer 3600, or an older row with none) keeps the hour.
+  assert.equal(cushionApplied(PLAN), true);
+  assert.equal(cushionApplied({ ...PLAN, buffer_seconds: 3600 }), true);
+  assert.equal(planAlarmMs(PLAN), T('2026-09-12T18:30:00.000Z'));
+  // An earlier coordinator time (a crew time) sets the alarm: no hour words.
+  const altEarly = { ...PLAN, buffer_seconds: 3600, alt_arrive_at: '2026-09-12T18:00:00.000Z', leave_by_at: '2026-09-12T14:25:00.000Z' };
+  assert.equal(cushionApplied(altEarly), false);
+  assert.equal(planAlarmMs(altEarly), T('2026-09-12T18:00:00.000Z'));
+  h = departureAlertTexts(altEarly, ORDER, { ...NOBODY, stage: 'heads_up', minutesToLeave: 60, nowMs: T('2026-09-12T13:25:00Z') });
+  assert.ok(h.body.startsWith('Leave NJ garage by 10:25 AM to arrive 3:30 PM. 3h 05m with traffic incl. ferry, +30m ferry.'), h.body);
+  assert.ok(h.body.includes('This alarm uses 2:00 PM.'), h.body);
+  // A later coordinator time: the time on file, less its hour, still sets
+  // the alarm, the hour words stay and the alt line names that alarm time.
+  const altLate = { ...PLAN, buffer_seconds: 3600, alt_arrive_at: '2026-09-12T19:00:00.000Z' };
+  assert.equal(cushionApplied(altLate), true);
+  h = departureAlertTexts(altLate, ORDER, { ...NOBODY, stage: 'heads_up', minutesToLeave: 60, nowMs: T('2026-09-12T13:55:00Z') });
+  assert.ok(h.body.includes('3h 05m with traffic incl. ferry, +1h buffer, +30m ferry.'), h.body);
+  assert.ok(h.body.includes('\nUnconfirmed: crew time 3:00 PM from a coordinator email (on file As close to 3:30/4 PM as possible). This alarm uses 2:30 PM.'), h.body);
+  // An app time with an earlier coordinator time: no hour either way.
+  assert.equal(cushionApplied({ ...appJob, alt_arrive_at: '2026-12-11T16:30:00.000Z' }), false);
+  assert.equal(planAlarmMs({ ...appJob, alt_arrive_at: '2026-12-11T16:30:00.000Z' }), T('2026-12-11T16:30:00.000Z'));
+  assert.equal(planAlarmMs(null), null);
+  pass('no "+1h buffer" words without the hour: a time set in the app (the Dec 11 job, leave 10:53 AM, 1h 07m) and an earlier coordinator time print the drive alone (ferry words kept); the customer\'s own time, an older row and a later coordinator time keep the hour, and the alt line names the real alarm time');
+}
 
 console.log(`\nPASS: ${passed} departure plan checks. No network, no database.`);

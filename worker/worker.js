@@ -7294,8 +7294,25 @@ export function originFor({ market, openShifts, lastShift }) {
 }
 
 // ── the arithmetic ───────────────────────────────────────────────────
-export const DEPARTURE_BUFFER_SECONDS = 3600;   // always
+export const DEPARTURE_BUFFER_SECONDS = 3600;   // the invoice's own window only (departureBufferSeconds)
 export const FERRY_QUEUE_SECONDS = 1800;        // added when the route has a ferry
+// The cushion before the arrival time (Sidd, 2026-12-10: "we already added
+// the 1 hour buffer to the delivery time so you dont need that 1 hr buffer
+// on the drive time"). A confirmed delivery_request set in the app (source
+// 'owner': the time sheet, or Accept on a Time change? row, both through
+// 038) is the CREW's time, one hour before the customer's own time, so the
+// planner adds nothing to the drive. A request copied from the customer's
+// email by hand (source 'email', 034: the Pridwin wedding's 'As close to
+// 3:30/4 PM as possible') and the invoice's own window are the customer's
+// time, so they keep the hour: the same one hour before rule, applied
+// here. Anything else keeps the hour too (the safe side). On 2026-12-10
+// the only upcoming confirmed time had been set in the app that day. An
+// undecided coordinator time (042) is a crew time (crewArrivalFromEmail)
+// and gets no cushion in the scan. The ferry allowance is a wait for the
+// boat, not a cushion, and is unchanged.
+export function departureBufferSeconds(arriveSource, requestSource) {
+  return arriveSource === 'delivery_request' && requestSource === 'owner' ? 0 : DEPARTURE_BUFFER_SECONDS;
+}
 export const ROUTE_CALLS_PER_TICK_MAX = 5;      // cost control per 5-minute tick
 export const DEPART_RADIUS_M = 400;             // this far from the garage after a pickup = departed
 export const NO_PICKUP_RADIUS_M = 2000;         // this far from the clock-in spot with no pickup = moving, no boxes
@@ -7563,6 +7580,14 @@ export function cardStatus(args) {
 const TIME_KEYWORDS = ['coconut', 'coconuts', 'hamptons', 'vendor arrival', 'vendors arrive', 'vendor load', 'vendor set',
   'deliver', 'delivery', 'drop off', 'drop-off', 'dropoff', 'arrival', 'arrive', 'arrives', 'load in', 'load-in', 'set up', 'setup'];
 const TIME_EXCLUDES = ['ceremony', 'cocktail hour', 'first dance', 'reception begins', 'toasts', 'cake cutting'];
+// Every time read out of a customer's or a coordinator's email ('can you
+// deliver at 1pm?', 'Vendor arrival 11 AM', 'load in 9am', the answer to
+// our reconfirmation email's 'arrival time: please tell us') is the
+// customer's time, and the crew comes ONE HOUR BEFORE it (Sidd,
+// 2026-12-10: a customer's 'delivered at 1pm' set as 12:00 PM; asked
+// about vendor arrival, load in and setup times: 'No, move every time 1
+// hour earlier'). crewArrivalFromEmail applies it.
+export const CREW_LEAD_MINUTES = 60;
 // Explicit clock tokens only (an am/pm on the token or borrowed across a
 // range separator, or 24-hour); a bare '2' is never a time here.
 function explicitClockTokens(text) {
@@ -7655,6 +7680,21 @@ export function extractArrivalTimes(rawText) {
     if (out.length === 3) break;
   }
   return out;
+}
+
+// The crew's arrival time for a time read out of an email (Sidd,
+// 2026-12-10): one hour before the email's time, every time ('can you
+// deliver at 1pm' -> 12:00 PM, 'vendor arrival 11 AM' -> 10:00 AM). A
+// time before 1:00 AM is never moved to the day before; it stays as
+// written. Pure. { hh, mm, label, asked } where asked is the email's own
+// label when the time was moved, else null.
+export function crewArrivalFromEmail(t) {
+  if (!t || !Number.isInteger(t.hh) || !Number.isInteger(t.mm)) return null;
+  const minutes = t.hh * 60 + t.mm - CREW_LEAD_MINUTES;
+  if (minutes < 0) return { hh: t.hh, mm: t.mm, label: clockLabel(t.hh, t.mm), asked: null };
+  const hh = Math.floor(minutes / 60);
+  const mm = minutes % 60;
+  return { hh, mm, label: clockLabel(hh, mm), asked: clockLabel(t.hh, t.mm) };
 }
 
 // ── reading a drop off address out of an email ──────────────────────
@@ -8158,10 +8198,40 @@ function providerName(source) {
 function breakdown(plan, style) {
   const drive = hmsLabel(plan.drive_seconds);
   const ferry = !!plan.has_ferry;
+  const hour = cushionApplied(plan);
   if (style === 'short') return `${drive}${ferry ? ' + ferry' : ''}`;
-  if (style === 'team') return `${drive}${ferry ? ' incl. ferry' : ''} + 1h buffer`;
-  if (style === 'daybefore') return `${drive} predicted traffic${ferry ? ' incl. ferry' : ''}, +1h buffer${ferry ? ', +30m ferry' : ''}`;
-  return `${drive} with traffic${ferry ? ' incl. ferry' : ''}, +1h buffer${ferry ? ', +30m ferry' : ''}`;
+  if (style === 'team') return `${drive}${ferry ? ' incl. ferry' : ''}${hour ? ' + 1h buffer' : ''}`;
+  if (style === 'daybefore') return `${drive} predicted traffic${ferry ? ' incl. ferry' : ''}${hour ? ', +1h buffer' : ''}${ferry ? ', +30m ferry' : ''}`;
+  return `${drive} with traffic${ferry ? ' incl. ferry' : ''}${hour ? ', +1h buffer' : ''}${ferry ? ', +30m ferry' : ''}`;
+}
+// The cushion on a plan row: its own buffer_seconds, or the hour for a row
+// written before 2026-12-10 that has none. Pure.
+function planBufferSeconds(plan) {
+  const n = plan ? Number(plan.buffer_seconds) : NaN;
+  return plan && plan.buffer_seconds != null && Number.isFinite(n) && n >= 0 ? n : DEPARTURE_BUFFER_SECONDS;
+}
+// The crew time the alarm uses: the time on file less its cushion, or an
+// undecided coordinator time (a crew time already) when that is earlier.
+// Epoch ms or null. Pure.
+export function planAlarmMs(plan) {
+  if (!plan) return null;
+  const onFile = plan.arrive_at ? Date.parse(plan.arrive_at) : NaN;
+  const alt = plan.alt_arrive_at ? Date.parse(plan.alt_arrive_at) : NaN;
+  const crewOnFile = Number.isFinite(onFile) ? onFile - planBufferSeconds(plan) * 1000 : NaN;
+  if (Number.isFinite(crewOnFile) && Number.isFinite(alt)) return Math.min(crewOnFile, alt);
+  if (Number.isFinite(crewOnFile)) return crewOnFile;
+  return Number.isFinite(alt) ? alt : null;
+}
+// True when the leave-by carries the hour of cushion: the row has one and
+// the time on file, not an earlier coordinator time, sets the alarm
+// (Sidd, 2026-12-10: no '+1h buffer' words on a time already one hour
+// before the customer's). Pure.
+export function cushionApplied(plan) {
+  if (planBufferSeconds(plan) <= 0) return false;
+  const onFile = plan && plan.arrive_at ? Date.parse(plan.arrive_at) : NaN;
+  const alarm = planAlarmMs(plan);
+  if (!Number.isFinite(onFile) || !Number.isFinite(alarm)) return true;
+  return alarm >= onFile - planBufferSeconds(plan) * 1000;
 }
 // "On shift (NY): Jayden Martin, at the garage since 12:12 PM" and the
 // other shapes. Names only; never an email or a phone number.
@@ -8183,7 +8253,8 @@ export function onShiftLine(ctx) {
 function altLine(plan, ctx) {
   if (!plan.alt_arrive_at) return '';
   const onFile = plan.window_text ? `on file ${plan.window_text}` : 'no clock time on file';
-  return `\nUnconfirmed: a coordinator email says ${marketTimeStr(plan.alt_arrive_at, ctx.market)} (${onFile}). This alarm uses ${marketTimeStr(plan.alt_arrive_at, ctx.market)}. Open Needs you to Accept or Keep.`;
+  const alarm = planAlarmMs(plan);
+  return `\nUnconfirmed: crew time ${marketTimeStr(plan.alt_arrive_at, ctx.market)} from a coordinator email (${onFile}). This alarm uses ${marketTimeStr(Number.isFinite(alarm) ? new Date(alarm).toISOString() : plan.alt_arrive_at, ctx.market)}. Open Needs you to Accept or Keep.`;
 }
 function tails(plan, ctx) {
   let text = altLine(plan, ctx);
@@ -8298,7 +8369,7 @@ export function dayBeforeLines(market, orders, plans, pendingProposals, unreadLi
       const leave = marketTimeStr(p.leave_by_at, market);
       manage.push(`• ${client} · ${dest} · arrive ${arrive}${w ? ` (window ${w})` : ''} · leave ${p.origin_label || 'the garage'} by ${leave} (${breakdown(p, 'daybefore')}) · ${qty}: brand and box them TODAY (${todayWd})`);
       let crew = `• ${client} · ${dest} · arrive ${arrive} · leave ${p.origin_label || 'the garage'} by ${leave} (${breakdown(p, 'team')}) · ${qty}: brand and box them TODAY (${todayWd})`;
-      if (p.alt_arrive_at) crew += ` · time not final (a coordinator email says ${marketTimeStr(p.alt_arrive_at, market)}, Sidd is deciding); the alarm uses ${leave}`;
+      if (p.alt_arrive_at) crew += ` · time not final (crew time ${marketTimeStr(p.alt_arrive_at, market)} from a coordinator email, Sidd is deciding); the alarm uses ${leave}`;
       team.push(crew);
     } else if (p.state === 'no_time') {
       manage.push(w ? `• NO TIME ON FILE: ${client} · ${dest} · window reads ${w} and I cannot read a clock time from it. Fix it in Needs you.`
@@ -8316,7 +8387,7 @@ export function dayBeforeLines(market, orders, plans, pendingProposals, unreadLi
     }
   }
   for (const pr of pendingProposals || []) {
-    manage.push(`• UNDECIDED EMAIL about tomorrow: ${surname(pr.client_name)}, a coordinator email says ${pr.proposed_label}, on file ${pr.on_file_window || 'no clock time'}. Tomorrow's alarm uses ${pr.proposed_label} until you decide (Needs you).`);
+    manage.push(`• UNDECIDED EMAIL about tomorrow: ${surname(pr.client_name)}, crew time ${pr.proposed_label} from a coordinator email, on file ${pr.on_file_window || 'no clock time'}. Tomorrow's alarm uses the earlier crew time until you decide (Needs you).`);
   }
   for (const u of unreadLinked || []) {
     manage.push(`• UNREAD EMAIL about tomorrow: ${collapseSpaces(u.client_name) || 'a job'}, ${u.why || 'coordinator email, no arrival time found'}. Open it in Outlook.`);
@@ -8702,7 +8773,7 @@ export async function runDeparturePlanScan(env) {
           alt_intake_id: altByOrder.has(o.id) ? altByOrder.get(o.id).intake_id : null,
           origin_kind: origin.kind, origin_lat: origin.lat, origin_lng: origin.lng, origin_label: origin.label, origin_shift_id: origin.shiftId,
           dest_source: dest.source, dest_address: dest.address,
-          buffer_seconds: DEPARTURE_BUFFER_SECONDS, ferry_seconds: FERRY_QUEUE_SECONDS,
+          buffer_seconds: departureBufferSeconds(arriveSource, dr && dr.source), ferry_seconds: FERRY_QUEUE_SECONDS,
           updated_at: nowIso,
         };
         // Carry the last good route unless the destination text changed.
@@ -8727,11 +8798,14 @@ export async function runDeparturePlanScan(env) {
         // coordinator time; the row's arrive_at stays the time on file.
         const onFileMs = row.arrive_at ? new Date(row.arrive_at).getTime() : null;
         const altMs = row.alt_arrive_at ? new Date(row.alt_arrive_at).getTime() : null;
-        const arriveMs = finite(onFileMs) && finite(altMs) ? Math.min(onFileMs, altMs) : (finite(onFileMs) ? onFileMs : null);
+        // arriveMs is on the time-on-file clock: a coordinator time (a crew
+        // time) counts with this row's cushion added back.
+        const arriveMs = finite(onFileMs) && finite(altMs) ? Math.min(onFileMs, altMs + row.buffer_seconds * 1000) : (finite(onFileMs) ? onFileMs : null);
         const arriveChanged = !!prev.arrive_at && !!row.arrive_at && new Date(prev.arrive_at).getTime() !== onFileMs;
         const prevAltMs = prev.alt_arrive_at ? new Date(prev.alt_arrive_at).getTime() : null;
         const prevOnFileMs = prev.arrive_at ? new Date(prev.arrive_at).getTime() : null;
-        const prevAlarmMs = finite(prevOnFileMs) && finite(prevAltMs) ? Math.min(prevOnFileMs, prevAltMs) : (finite(prevOnFileMs) ? prevOnFileMs : null);
+        const prevBufferMs = planBufferSeconds(prev) * 1000;
+        const prevAlarmMs = finite(prevOnFileMs) && finite(prevAltMs) ? Math.min(prevOnFileMs, prevAltMs + prevBufferMs) : (finite(prevOnFileMs) ? prevOnFileMs : null);
         const altOnlyChanged = !arriveChanged && finite(prevAlarmMs) && finite(arriveMs) && prevAlarmMs !== arriveMs;
         // The route, when due and when we still have budget.
         if (row.state === 'pending' || (row.state === 'planned')) {
@@ -8764,7 +8838,12 @@ export async function runDeparturePlanScan(env) {
         // Leave-by and ETA.
         row.leave_by_at = null; row.eta_at = null;
         if (finite(arriveMs) && finite(row.drive_seconds)) {
-          const leaveMs = leaveByMs({ arriveAtMs: arriveMs, driveSeconds: row.drive_seconds, hasFerry: row.has_ferry });
+          // The crew time the van must make: the time on file less its
+          // cushion (none for a time set in the app, an hour for the
+          // customer's own time), or an undecided coordinator time when
+          // that is earlier (a crew time already, so no cushion).
+          const crewMs = arriveMs - row.buffer_seconds * 1000;
+          const leaveMs = leaveByMs({ arriveAtMs: crewMs, driveSeconds: row.drive_seconds, hasFerry: row.has_ferry, bufferSeconds: 0 });
           row.leave_by_at = leaveMs ? new Date(leaveMs).toISOString() : null;
         }
         // Movement from the open shifts in this market.
@@ -9033,6 +9112,17 @@ export function proposalTexts(kind, order, ctx) {
   const onFileShort = c.onFileText ? c.onFileText : 'no clock time';
   if (kind === 'time_change') {
     const evidence = c.evidence ? ` (${c.where && c.where.startsWith('attachment:') ? 'PDF timeline' : 'email'}: "${c.evidence}")` : '';
+    // A customer's own time is moved one hour earlier (crewArrivalFromEmail):
+    // the banner says both, so 12:00 PM next to "deliver at 1pm" is clear.
+    // clockLabel output only ('1:00 PM'), never free text, so it prints as is.
+    const asked = typeof c.asked === 'string' && /^\d{1,2}:\d{2} [AP]M$/.test(c.asked) ? c.asked : '';
+    if (asked) {
+      return {
+        title: `Time change? ${tag}, ${day}`,
+        body: `A coordinator email asks for ${asked}${evidence}. Crew time, one hour before: ${c.label}. On file: ${onFile}. Open Needs you to Accept or Keep. Until you decide, the alarm uses ${c.label}.`,
+        managerBody: `A coordinator email asks for ${asked}, so crew time ${c.label}, on file ${onFileShort}. Sidd decides in the app. Until then the alarm uses ${c.label}.`,
+      };
+    }
     return {
       title: `Time change? ${tag}, ${day}`,
       body: `A coordinator email says arrive ${c.label}${evidence}. On file: ${onFile}. Open Needs you to Accept or Keep. Until you decide, the alarm uses ${c.label}.`,
@@ -9614,8 +9704,21 @@ export async function runProposalScan(env) {
               counts.noTime++;
               return 'none';
             }
-            const best = times[0];
-            const conflicts = !onFileParsed || !onFileParsed.ok || windowsConflict({ hh: best.hh, mm: best.mm }, { hh: onFileParsed.hh, mm: onFileParsed.mm });
+            // The crew time, not the email's own: a customer's 1 PM is a
+            // 12:00 PM arrival (crewArrivalFromEmail, Sidd 2026-12-10). It
+            // is what is compared with the time on file, proposed, written
+            // by Accept and used by the alarm until he decides.
+            const best = crewArrivalFromEmail(times[0]);
+            if (!best) { counts.skipped++; return 'none'; }
+            const emailLine = times[0].line;
+            const emailWhere = times[0].where;
+            // Like with like: a time set in the app (source owner) is a crew
+            // time, so it meets the crew time; a time copied from the
+            // customer's email by hand is the customer's own, so it meets
+            // the email's own time (the departure plan gives it the hour).
+            const onFileIsCrew = departureBufferSeconds('delivery_request', dr && dr.source) === 0;
+            const compared = onFileIsCrew ? { hh: best.hh, mm: best.mm } : { hh: times[0].hh, mm: times[0].mm };
+            const conflicts = !onFileParsed || !onFileParsed.ok || windowsConflict(compared, { hh: onFileParsed.hh, mm: onFileParsed.mm });
             if (!conflicts) { counts.agree++; return 'agree'; }
             // The STALE rule: the owner confirmed a time in the app AFTER this
             // email arrived, so the email is not news (a replayed August email
@@ -9649,14 +9752,14 @@ export async function runProposalScan(env) {
               headers: sbHeaders(env, { 'Content-Type': 'application/json', 'Prefer': 'resolution=ignore-duplicates,return=minimal' }),
               body: JSON.stringify({
                 intake_id: row.id, order_id: o.id, proposed_arrive_at: proposedArrive, proposed_label: best.label,
-                evidence_line: stripContactShapes(best.line).slice(0, 200), evidence_where: String(best.where || 'body').slice(0, 120),
+                evidence_line: stripContactShapes(emailLine).slice(0, 200), evidence_where: String(emailWhere || 'body').slice(0, 120),
                 on_file_window: onFileText || null, on_file_checked_at: dr && dr.checked_at ? String(dr.checked_at) : null,
                 found_at: nowIso, updated_at: nowIso,
               }),
             }, 15000);
             if (!insert.ok) { counts.failed++; console.error('proposal insert failed for intake #' + row.id + ':', insert.status); return 'none'; }
             const texts = proposalTexts('time_change', o, {
-              day, label: best.label, evidence: stripContactShapes(best.line).slice(0, 120), where: best.where,
+              day, label: best.label, asked: best.asked, evidence: stripContactShapes(emailLine).slice(0, 120), where: emailWhere,
               onFileText, onFileSource: onFileSourceLabel(dr), onFileChecked: dr && dr.checked_at,
             });
             const ownerId = await derivedQueueId('hc-proposal-v1\0' + row.id, 'owner');

@@ -287,22 +287,47 @@ const crewShift = { id: 's-crew', worker_name: 'Hashim Nadir', worker_email: 'cr
 {
   const row = plannedRow({ silenced_at: '2026-09-12T13:00:00+00:00', alerts: { heads_up: {}, leave_now: {} }, computed_at: '2026-09-12T13:50:00+00:00' });
   const order = pridwinOrder({ delivery_request: { date: '2026-09-12', window: '2:00 PM', status: 'confirmed', source: 'owner', checked_at: '2026-09-12T13:52:00Z' } });
-  const { h } = await scanAt('2026-09-12T13:20:00Z', APPLE_ENV, { orders: [order], plans: [row] });
+  // A time set in the app is the crew's time (Sidd, 2026-12-10), so no
+  // hour of cushion: 2:00 PM less 3h 05m and the 30 minute ferry is 10:25.
+  const { h } = await scanAt('2026-09-12T14:20:00Z', APPLE_ENV, { orders: [order], plans: [row] });
   const stored = h.plans.get(ORDER_ID);
   assert.equal(stored.arrive_at, '2026-09-12T18:00:00.000Z');
   assert.equal(stored.silenced_at, null);
-  assert.equal(stored.leave_by_at, '2026-09-12T13:25:00.000Z');
+  assert.equal(stored.buffer_seconds, 0, 'a time set in the app gets no cushion');
+  assert.equal(stored.leave_by_at, '2026-09-12T14:25:00.000Z');
   const q = h.queuePosts()[0];
   // Five minutes to the new leave-by counts as "now" (one tick wide).
   assert.equal(q.payload.aps.alert.title, 'LEAVE NOW: Canelle / Pridwin');
   assert.ok(q.payload.aps.alert.body.endsWith('Alerts un-silenced: the time changed.'));
   pass('a new time (Accept or owner edit): stamps reset, silence lifted, the next banner says so');
 }
+// ── 8a. The cushion (Sidd, 2026-12-10): only the customer's own time ─
+// keeps the hour. 3:30 PM, a 3h 05m drive and the 30 minute ferry.
+{
+  const cases = [
+    { name: 'set in the app', dr: { date: '2026-09-12', window: '3:30 PM', status: 'confirmed', source: 'owner', checked_at: '2026-09-11T13:52:00Z' }, inv: null, source: 'delivery_request', buffer: 0, leave: '2026-09-12T15:55:00.000Z' },
+    { name: "copied from the customer's email", dr: { date: '2026-09-12', window: '3:30 PM', status: 'confirmed', source: 'email', checked_at: '2026-09-06T19:29:22.762Z' }, inv: null, source: 'delivery_request', buffer: 3600, leave: '2026-09-12T14:55:00.000Z' },
+    { name: "the invoice's own window", dr: null, inv: '3:30 PM', source: 'invoice_window', buffer: 3600, leave: '2026-09-12T14:55:00.000Z' },
+    { name: 'a requested (not confirmed) time falls back to the invoice', dr: { date: '2026-09-12', window: '3:30 PM', status: 'requested', source: 'owner', checked_at: '2026-09-11T13:52:00Z' }, inv: '3:30 PM', source: 'invoice_window', buffer: 3600, leave: '2026-09-12T14:55:00.000Z' },
+  ];
+  for (const c of cases) {
+    const order = pridwinOrder({ delivery_request: c.dr, invoice_fulfillment: { read_status: 'complete', address: 'Pridwin Hotel, Shelter Island, NY, US', delivery_date: '2026-09-12', ...(c.inv ? { delivery_window: c.inv } : {}) } });
+    const { h } = await scanAt('2026-09-12T12:55:00Z', APPLE_ENV, { orders: [order] });
+    const up = h.upserts()[0];
+    assert.equal(up.arrive_source, c.source, c.name);
+    assert.equal(up.arrive_at, '2026-09-12T19:30:00.000Z', c.name);
+    assert.equal(up.buffer_seconds, c.buffer, c.name);
+    assert.equal(up.leave_by_at, c.leave, c.name);
+  }
+  pass('the cushion: none for a time set in the app, an hour for an email-copied time and for the invoice window');
+}
 // ── 9. Vegas: the crew there, not the NY crew ───────────────────────
 {
   const lian = { id: 's-lian', worker_name: 'Lian Alpuerto', worker_email: 'vegas@example.invalid', market: 'vegas', clock_in_at: '2026-09-12T16:00:00Z', clock_in_lat: 36.11, clock_in_lng: -115.17 };
   const order = pridwinOrder({ id: 'v1', client_name: 'Dana Ruiz', venue: 'Wynn', delivery_notes: 'Wynn Las Vegas, Las Vegas, NV', market: 'vegas', invoice_fulfillment: null, delivery_request: { date: '2026-09-12', window: '2 PM', status: 'confirmed', source: 'owner', checked_at: 'x' } });
-  const { h } = await scanAt('2026-09-12T19:30:00Z', APPLE_ENV, { orders: [order], shifts: [lian], points: { 's-lian': [fresh({ lat: 36.11, lng: -115.17 }, '2026-09-12T19:30:00Z', 1)] } });
+  // 1:45 PM PT: 15 minutes before the leave-by (2 PM set in the app is the
+  // crew's time, so no cushion: 2 PM less the 15 minute drive is 1:45 PM).
+  const { h } = await scanAt('2026-09-12T20:30:00Z', APPLE_ENV, { orders: [order], shifts: [lian], points: { 's-lian': [fresh({ lat: 36.11, lng: -115.17 }, '2026-09-12T20:30:00Z', 1)] } });
   const up = h.upserts()[0];
   assert.equal(up.origin_kind, 'clock_in'); assert.equal(up.origin_label, 'where Lian clocked in');
   assert.equal(up.arrive_at, '2026-09-12T21:00:00.000Z');
