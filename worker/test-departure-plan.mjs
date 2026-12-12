@@ -19,7 +19,9 @@ import {
   departureDestination, originFor, leaveByMs, refreshDue, movementState, pickupSeenByGps, alertStage,
   departureQueueId, cardStatus, departureCard, cardJobTag, buildLiveActivityContentState,
   routeSanity, extractArrivalTimes, windowsConflict, pushBodyByteCap,
-  departureAlertTexts, onShiftLine, dayBeforeLines, stripDateShapes,
+  departureAlertTexts, onShiftLine, dayBeforeLines, stripDateShapes, bannerPlace, tagPlace,
+  confirmedSameDayRequest, confirmedContactFirstName, nextCardPlan, CARD_ARRIVED_HOLD_MS,
+  CARD_NEXT_LEAVE_MARGIN_MS, crewNotesPointerOn, boxesOnVan,
   DEPARTURE_BUFFER_SECONDS, FERRY_QUEUE_SECONDS, ROUTE_CALLS_PER_TICK_MAX, departureBufferSeconds,
   cushionApplied, planAlarmMs,
 } from './worker.js';
@@ -248,11 +250,36 @@ assert.deepEqual(dc(), {
 assert.deepEqual(dc({ nowMs: T('2026-09-12T15:00:00Z') }), { ...dc(), status: 'LEAVE NOW · Pridwin', headline: 'LEAVE NOW' });
 assert.deepEqual(dc({ nowMs: T('2026-09-12T15:25:00Z') }), { ...dc(), status: 'Late 30m · Pridwin', headline: 'Late 30m', lateMinutes: 30 });
 assert.deepEqual(dc({ nowMs: T('2026-09-12T17:42:00Z') }), { ...dc(), status: 'Late 2h47m · Pridwin', headline: 'Late 2h47m', lateMinutes: 167 });
-// En route: the ETA clock is on the headline whenever it is known; the
-// 20-character words only say ETA when it is later than the arrival time.
-assert.deepEqual(dc({ movement: 'departed', etaMs: T('2026-09-12T20:45:00Z') }), { ...dc(), status: 'ETA 4:45p · Pridwin', stage: 'enroute', headline: 'ETA 4:45 PM', etaISO: '2026-09-12T20:45:00.000Z' });
-assert.deepEqual(dc({ movement: 'departed', etaMs: T('2026-09-12T19:00:00Z') }), { ...dc(), status: 'Enroute', stage: 'enroute', headline: 'ETA 3:00 PM', etaISO: '2026-09-12T19:00:00.000Z' });
+// En route: the headline is 'ETA 4:45 | due 3:30' whenever the ETA is
+// known (2026-12-07); the 20-character words only say ETA when it is
+// later than the due time.
+assert.deepEqual(dc({ movement: 'departed', etaMs: T('2026-09-12T20:45:00Z') }), { ...dc(), status: 'ETA 4:45p · Pridwin', stage: 'enroute', headline: 'ETA 4:45 | due 3:30', etaISO: '2026-09-12T20:45:00.000Z' });
+assert.deepEqual(dc({ movement: 'departed', etaMs: T('2026-09-12T19:00:00Z') }), { ...dc(), status: 'Enroute', stage: 'enroute', headline: 'ETA 3:00 | due 3:30', etaISO: '2026-09-12T19:00:00.000Z' });
 assert.deepEqual(dc({ movement: 'departed' }), { ...dc(), status: 'Enroute', stage: 'enroute', headline: 'En route' });
+// Still driving after the due time: 'Late 6m' (red on build 44), counted
+// from the due time, with the ETA kept for the phone.
+assert.deepEqual(dc({ movement: 'departed', nowMs: T('2026-09-12T19:36:00Z'), etaMs: T('2026-09-12T19:50:00Z') }),
+  { ...dc(), status: 'Late 6m · Pridwin', stage: 'enroute', headline: 'Late 6m', etaISO: '2026-09-12T19:50:00.000Z', lateMinutes: 6 });
+assert.deepEqual(dc({ movement: 'departed', nowMs: T('2026-09-12T20:35:00Z') }),
+  { ...dc(), status: 'Late 1h05m · Pridwin', stage: 'enroute', headline: 'Late 1h05m', lateMinutes: 65 });
+// Less than a whole minute past due is not late yet.
+assert.equal(dc({ movement: 'departed', nowMs: T('2026-09-12T19:30:40Z'), etaMs: T('2026-09-12T19:40:00Z') }).headline, 'ETA 3:40 | due 3:30');
+// 'due' is the alarm's time, on the customer's clock: the earlier of the
+// time on file (3:30 PM) and an undecided coordinator time (a crew time)
+// with this row's cushion added back (twelfth review, 2026-12-12). An
+// earlier one (1:00 PM crew time, 2:00 PM with the hour) wins...
+const ALT = { ...PLAN, alt_arrive_at: '2026-09-12T17:00:00.000Z' };
+assert.equal(dc({ plan: ALT, movement: 'departed', nowMs: T('2026-09-12T17:00:00Z'), etaMs: T('2026-09-12T17:48:00Z') }).headline, 'ETA 1:48 | due 2:00');
+assert.equal(dc({ plan: ALT, movement: 'departed', nowMs: T('2026-09-12T17:00:00Z'), etaMs: T('2026-09-12T17:48:00Z') }).status, 'Enroute');
+assert.equal(dc({ plan: ALT, movement: 'departed', nowMs: T('2026-09-12T17:00:00Z'), etaMs: T('2026-09-12T18:12:00Z') }).status, 'ETA 2:12p · Pridwin');
+assert.deepEqual(dc({ plan: ALT, movement: 'departed', nowMs: T('2026-09-12T18:06:00Z'), etaMs: T('2026-09-12T18:20:00Z') }),
+  { ...dc(), status: 'Late 6m · Pridwin', stage: 'enroute', headline: 'Late 6m', etaISO: '2026-09-12T18:20:00.000Z', lateMinutes: 6 });
+// ...a later one never moves the alarm, and with no time on file there is no due.
+assert.equal(dc({ plan: { ...PLAN, alt_arrive_at: '2026-09-12T21:00:00.000Z' }, movement: 'departed', etaMs: T('2026-09-12T19:00:00Z') }).headline, 'ETA 3:00 | due 3:30');
+assert.deepEqual(dc({ plan: { ...PLAN, arrive_at: null, alt_arrive_at: '2026-09-12T18:00:00.000Z' }, movement: 'departed', nowMs: T('2026-09-12T19:00:00Z'), etaMs: T('2026-09-12T19:20:00Z') }),
+  { ...dc(), status: 'Enroute', stage: 'enroute', headline: 'ETA 3:20 PM', etaISO: '2026-09-12T19:20:00.000Z' });
+// Vegas reads its own clock en route too, with no ' PT' on the card.
+assert.equal(dc({ plan: { ...PLAN, market: 'vegas', arrive_at: '2026-09-12T21:00:00.000Z' }, market: 'vegas', movement: 'departed', etaMs: T('2026-09-12T20:48:00Z') }).headline, 'ETA 1:48 | due 2:00');
 assert.deepEqual(dc({ movement: 'arrived', nowMs: T('2026-09-12T21:00:00Z') }), { ...dc(), status: 'On site · Pridwin', stage: 'arrived', headline: 'On site' });
 // Moving without a pickup keeps its warning words even when late.
 assert.deepEqual(dc({ movement: 'moving_no_pickup', nowMs: T('2026-09-12T15:25:00Z') }), { ...dc(), status: 'No pickup · Pridwin', stage: 'enroute', headline: 'No pickup' });
@@ -262,10 +289,161 @@ assert.deepEqual(dc({ plan: { ...PLAN, leave_by_at: null } }), { ...dc(), status
 assert.equal(dc({ plan: { ...PLAN, market: 'vegas' }, market: 'vegas' }).headline, 'Leave by 7:55 AM');
 assert.equal(dc({ plan: { ...PLAN, market: 'vegas' }, market: 'vegas' }).status, 'Leave by 7:55a');
 // The words never drift from cardStatus: same tree, same text.
-for (const extra of [{}, { nowMs: T('2026-09-12T15:00:00Z') }, { nowMs: T('2026-09-12T17:42:00Z') }, { movement: 'departed', etaMs: T('2026-09-12T20:45:00Z') }, { movement: 'arrived' }, { movement: 'moving_no_pickup' }]) {
+for (const extra of [{}, { nowMs: T('2026-09-12T15:00:00Z') }, { nowMs: T('2026-09-12T17:42:00Z') }, { movement: 'departed', etaMs: T('2026-09-12T20:45:00Z') }, { movement: 'departed', nowMs: T('2026-09-12T19:36:00Z'), etaMs: T('2026-09-12T19:50:00Z') }, { movement: 'arrived' }, { movement: 'moving_no_pickup' }]) {
   assert.equal(dc(extra).status, cs(extra));
 }
 pass('departureCard: stage, headline, leaveByISO, etaISO and lateMinutes for every movement, words identical to cardStatus');
+
+// ── 10b2. nextCardPlan: the card follows the next unfinished job (A3) ──
+{
+  const ARR = '2026-09-12T19:20:00.000Z';
+  const job1 = { order_id: 'job-1', state: 'planned', leave_by_at: '2026-09-12T14:55:00Z' };
+  const job2 = { order_id: 'job-2', state: 'planned', leave_by_at: '2026-09-12T20:30:00Z' };
+  const done1 = { ...job1, state: 'arrived', alerts: { arrived_at: ARR } };
+  const at = (iso) => T(iso);
+  assert.equal(CARD_ARRIVED_HOLD_MS, 30 * MIN);
+  assert.equal(nextCardPlan(null, at(ARR)), null);
+  assert.equal(nextCardPlan([], at(ARR)), null);
+  // Both planned: the earlier leave-by, whatever order the rows come in.
+  assert.equal(nextCardPlan([job2, job1], at('2026-09-12T13:00:00Z')).order_id, 'job-1');
+  // Job 1 arrived: "On site" for it until 30 minutes after the stamp, then job 2.
+  assert.equal(nextCardPlan([done1, job2], at('2026-09-12T19:30:00Z')).order_id, 'job-1');
+  assert.equal(nextCardPlan([done1, job2], at('2026-09-12T19:49:59Z')).order_id, 'job-1');
+  assert.equal(nextCardPlan([done1, job2], at('2026-09-12T19:50:00Z')).order_id, 'job-2');
+  assert.equal(nextCardPlan([job2, done1], at('2026-09-12T19:51:00Z')).order_id, 'job-2');
+  // The last job finished and its 30 minutes are up: nothing left to show.
+  assert.equal(nextCardPlan([done1], at('2026-09-12T19:51:00Z')), null);
+  // An arrived row with no stamp (arrived before this rule) or a broken stamp is finished.
+  assert.equal(nextCardPlan([{ ...job1, state: 'arrived' }, job2], at('2026-09-12T19:30:00Z')).order_id, 'job-2');
+  assert.equal(nextCardPlan([{ ...job1, state: 'arrived', alerts: { arrived_at: 'soon' } }, job2], at('2026-09-12T19:30:00Z')).order_id, 'job-2');
+  assert.equal(nextCardPlan([{ ...job1, state: 'arrived', alerts: null }], at('2026-09-12T19:30:00Z')), null);
+  // Two jobs arrived inside the window: the latest arrival.
+  const done2 = { ...job2, state: 'arrived', alerts: { arrived_at: '2026-09-12T19:25:00.000Z' } };
+  assert.equal(nextCardPlan([done1, done2], at('2026-09-12T19:30:00Z')).order_id, 'job-2');
+  // The hold ends early once the next job's leave-by is 15 minutes away or
+  // past (review nit, 2026-12-07): a tight two-stop day counts down to job
+  // 2 instead of saying On site for job 1.
+  assert.equal(CARD_NEXT_LEAVE_MARGIN_MS, 15 * MIN);
+  const tight2 = { order_id: 'job-2', state: 'planned', leave_by_at: '2026-09-12T19:40:00Z' };
+  assert.equal(nextCardPlan([done1, tight2], at('2026-09-12T19:24:59Z')).order_id, 'job-1');
+  assert.equal(nextCardPlan([done1, tight2], at('2026-09-12T19:25:00Z')).order_id, 'job-2');
+  assert.equal(nextCardPlan([tight2, done1], at('2026-09-12T19:45:00Z')).order_id, 'job-2');
+  // A planned row whose leave-by was already behind the crew when they
+  // arrived (a stale row) never cuts the hold; after the hold it is next.
+  const stale0 = { order_id: 'job-0', state: 'planned', leave_by_at: '2026-09-12T14:00:00Z' };
+  assert.equal(nextCardPlan([done1, stale0], at('2026-09-12T19:30:00Z')).order_id, 'job-1');
+  assert.equal(nextCardPlan([done1, stale0], at('2026-09-12T19:50:00Z')).order_id, 'job-0');
+  // Second review (2026-12-07): 'due after this arrival' reads the arrival
+  // times, not the leave-by. Job 2's leave-by (19:00) passed while the crew
+  // were driving to job 1 (arrived 19:20), but it is due at 20:30: late,
+  // not stale, so it cuts the hold at once (its boxes are still at the
+  // garage: no movement on file, so the garage leave-by rule applies).
+  const late2 = { order_id: 'job-2', state: 'planned', leave_by_at: '2026-09-12T19:00:00Z', arrive_at: '2026-09-12T20:30:00Z' };
+  assert.equal(nextCardPlan([done1, late2], at('2026-09-12T19:21:00Z')).order_id, 'job-2');
+  // Due before the crew reached job 1: twelfth review (2026-12-12), a
+  // planned job whose due time has already passed is late, not stale, and
+  // cuts the hold (the crew reached job 1 late while job 2 was due at 2:00
+  // PM). A job the crew SKIPPED is hidden by the passed rule instead, which
+  // needs the reached job's own time on file (see reachA below).
+  const before2 = { ...late2, arrive_at: '2026-09-12T18:00:00Z' };
+  assert.equal(nextCardPlan([done1, before2], at('2026-09-12T19:21:00Z')).order_id, 'job-2');
+  // A pending coordinator time before the arrival, the time on file after
+  // it: the job may still be ahead, so it cuts the hold.
+  const alt2 = { ...late2, arrive_at: '2026-09-12T21:00:00Z', alt_arrive_at: '2026-09-12T19:10:00Z' };
+  assert.equal(nextCardPlan([done1, alt2], at('2026-09-12T19:21:00Z')).order_id, 'job-2');
+  // Both times before the arrival and already past: late too (twelfth review).
+  const both2 = { ...late2, arrive_at: '2026-09-12T19:15:00Z', alt_arrive_at: '2026-09-12T19:10:00Z' };
+  assert.equal(nextCardPlan([done1, both2], at('2026-09-12T19:21:00Z')).order_id, 'job-2');
+  // A later job due after the arrival but leaving more than 15 minutes from now keeps the hold.
+  const far2 = { ...late2, leave_by_at: '2026-09-12T20:00:00Z' };
+  assert.equal(nextCardPlan([done1, far2], at('2026-09-12T19:21:00Z')).order_id, 'job-1');
+  assert.equal(nextCardPlan([done1, far2], at('2026-09-12T19:45:00Z')).order_id, 'job-2');
+  // Third review (2026-12-07): a job whose boxes are already on the van
+  // (movement 'departed', the usual multi-stop day) is read by its own
+  // ETA, not its garage leave-by, which passed before the crew even
+  // reached job 1. Montauk due 6:30 PM (22:30Z), garage leave-by 2:30 PM.
+  const van2 = { order_id: 'job-2', state: 'planned', movement: 'departed', leave_by_at: '2026-09-12T18:30:00Z', arrive_at: '2026-09-12T22:30:00Z', eta_at: '2026-09-12T19:56:00Z' };
+  assert.equal(nextCardPlan([done1, van2], at('2026-09-12T19:21:00Z')).order_id, 'job-1');
+  assert.equal(nextCardPlan([van2, done1], at('2026-09-12T19:49:59Z')).order_id, 'job-1');
+  assert.equal(nextCardPlan([done1, van2], at('2026-09-12T19:50:00Z')).order_id, 'job-2');
+  // Its ETA plus 15 minutes reaches the due time: the hold ends at once.
+  const tightVan = { ...van2, arrive_at: '2026-09-12T20:10:00Z' };
+  assert.equal(nextCardPlan([done1, tightVan], at('2026-09-12T19:21:00Z')).order_id, 'job-2');
+  assert.equal(nextCardPlan([done1, { ...tightVan, arrive_at: '2026-09-12T20:11:01Z' }], at('2026-09-12T19:21:00Z')).order_id, 'job-1');
+  // Already late by its ETA: the hold ends at once.
+  assert.equal(nextCardPlan([done1, { ...van2, eta_at: '2026-09-12T22:40:00Z' }], at('2026-09-12T19:21:00Z')).order_id, 'job-2');
+  // The due time is the alarm's (the earlier pending coordinator time, a
+  // crew time: 19:05 plus the row's hour is 20:05 on the customer's clock).
+  assert.equal(nextCardPlan([done1, { ...van2, alt_arrive_at: '2026-09-12T19:05:00Z' }], at('2026-09-12T19:21:00Z')).order_id, 'job-2');
+  // No ETA on file: the hold ends once the due time is 15 minutes away.
+  const noEta = { ...van2, eta_at: null, arrive_at: '2026-09-12T19:45:00Z' };
+  assert.equal(nextCardPlan([done1, noEta], at('2026-09-12T19:29:59Z')).order_id, 'job-1');
+  assert.equal(nextCardPlan([done1, noEta], at('2026-09-12T19:30:00Z')).order_id, 'job-2');
+  // The same job with its boxes still at the garage keeps the leave-by rule.
+  assert.equal(nextCardPlan([done1, { ...van2, movement: 'at_origin' }], at('2026-09-12T19:21:00Z')).order_id, 'job-2');
+  assert.equal(nextCardPlan([done1, { ...van2, movement: 'moving_no_pickup' }], at('2026-09-12T19:21:00Z')).order_id, 'job-2');
+  // Boxes on the van also when the GPS SAW them leave today
+  // (alerts.left_garage_at) and has since gone quiet (an iPhone parked at
+  // a stop sends no points), so the garage leave-by never cuts the hold
+  // then (fourth review). A garage visit alone (pickup_seen_at, usually the
+  // clock-in) is NOT enough: a phone sitting still at the garage reads
+  // 'unknown' too (fifth review, 2026-12-07).
+  const LEFT = { left_garage_at: '2026-09-12T13:10:00Z' };
+  assert.equal(boxesOnVan({ movement: 'departed' }), true);
+  assert.equal(boxesOnVan({ movement: 'unknown', alerts: LEFT }), true);
+  // Seventh review (2026-12-07): only a quiet phone counts. The scan
+  // clears the stamp at a clock-out, so 'nobody' gets the garage ladder.
+  assert.equal(boxesOnVan({ movement: 'nobody', alerts: LEFT }), false);
+  assert.equal(boxesOnVan({ movement: 'unknown', pickup_seen_at: '2026-09-12T13:05:00Z' }), false);
+  assert.equal(boxesOnVan({ movement: 'nobody', pickup_seen_at: '2026-09-12T13:05:00Z', alerts: {} }), false);
+  assert.equal(boxesOnVan({ movement: 'unknown' }), false);
+  // Seventh review: any crew at the garage could be the driver still
+  // loading, so 'at_origin' never counts as boxes on the van.
+  assert.equal(boxesOnVan({ movement: 'at_origin', alerts: LEFT }), false);
+  assert.equal(boxesOnVan({ movement: 'moving_no_pickup', alerts: LEFT }), false);
+  assert.equal(boxesOnVan({ movement: 'unknown', alerts: 'x' }), false);
+  assert.equal(boxesOnVan(null), false);
+  // Twelfth review (2026-12-12): the quiet stamp counts only while the van
+  // could still be on the way (its time plus the drive, the ferry allowance
+  // and half an hour), so the row carries its drive time and a fresh stamp.
+  // Thirteenth review: the stamp also stops 10 minutes after leave-by, so this
+  // row's leave-by is 19:15Z and its stamp 19:10Z (live until 19:25Z).
+  const quiet2 = { ...van2, leave_by_at: '2026-09-12T19:15:00Z', movement: 'unknown', pickup_seen_at: '2026-09-12T13:05:00Z', drive_seconds: 3600, has_ferry: false, alerts: { left_garage_at: '2026-09-12T19:10:00Z' }, eta_at: null };
+  assert.equal(nextCardPlan([done1, quiet2], at('2026-09-12T19:21:00Z')).order_id, 'job-1');
+  assert.equal(nextCardPlan([done1, { ...quiet2, alerts: {} }], at('2026-09-12T19:21:00Z')).order_id, 'job-2');
+  // A job due BEFORE a job the crew already reached was done or skipped
+  // with no arrival seen: it never cuts a hold and is never picked again.
+  // Pier arrived 10:05 (due 10:30); Javits due 12:00 never flipped;
+  // Rockefeller arrived 11:30 (due 12:30); Industry City due 15:00.
+  const pier = { order_id: 'pier', state: 'arrived', arrive_at: '2026-09-12T14:30:00Z', leave_by_at: '2026-09-12T12:00:00Z', alerts: { arrived_at: '2026-09-12T14:05:00Z' } };
+  const javits = { order_id: 'javits', state: 'planned', movement: 'departed', arrive_at: '2026-09-12T16:00:00Z', leave_by_at: '2026-09-12T13:30:00Z', eta_at: '2026-09-12T15:46:00Z' };
+  const rock = { order_id: 'rock', state: 'arrived', arrive_at: '2026-09-12T16:30:00Z', leave_by_at: '2026-09-12T14:00:00Z', alerts: { arrived_at: '2026-09-12T15:30:00Z' } };
+  const city = { order_id: 'city', state: 'planned', movement: 'departed', arrive_at: '2026-09-12T19:00:00Z', leave_by_at: '2026-09-12T16:40:00Z', eta_at: '2026-09-12T16:05:00Z' };
+  assert.equal(nextCardPlan([pier, javits, rock, city], at('2026-09-12T15:35:00Z')).order_id, 'rock');
+  assert.equal(nextCardPlan([pier, javits, rock, city], at('2026-09-12T16:00:00Z')).order_id, 'city');
+  assert.equal(nextCardPlan([pier, javits, rock], at('2026-09-12T17:35:00Z')), null);
+  // Before the crew reach Rockefeller, Javits is still the next job.
+  assert.equal(nextCardPlan([pier, javits, { ...rock, state: 'planned', alerts: {} }, city], at('2026-09-12T15:00:00Z')).order_id, 'javits');
+  // Two jobs due at the same time: reaching one never passes the other.
+  assert.equal(nextCardPlan([{ ...rock, arrive_at: '2026-09-12T16:00:00Z' }, javits], at('2026-09-12T16:05:00Z')).order_id, 'javits');
+  // Fifth review (2026-12-07): a reached job is measured by the time the
+  // crew were aiming for (its alarm time, the earlier of the time on file
+  // and a pending coordinator time), so a pending time on it, earlier or
+  // later, never hides the real next stop.
+  const reachA = { order_id: 'A', state: 'arrived', arrive_at: '2026-09-12T17:00:00Z', alt_arrive_at: '2026-09-12T15:00:00Z', leave_by_at: '2026-09-12T14:00:00Z', alerts: { arrived_at: '2026-09-12T15:55:00Z' } };
+  const nextB = { order_id: 'B', state: 'planned', movement: 'departed', arrive_at: '2026-09-12T16:45:00Z', leave_by_at: '2026-09-12T15:00:00Z', eta_at: '2026-09-12T16:40:00Z' };
+  for (const iso of ['2026-09-12T16:00:00Z', '2026-09-12T16:10:00Z', '2026-09-12T16:30:00Z']) assert.equal(nextCardPlan([reachA, nextB], at(iso)).order_id, 'B', iso);
+  const reachLater = { ...reachA, alt_arrive_at: '2026-09-12T19:00:00Z', alerts: { arrived_at: '2026-09-12T16:50:00Z' } };
+  const nextC = { ...nextB, order_id: 'C', arrive_at: '2026-09-12T18:30:00Z', eta_at: null };
+  for (const iso of ['2026-09-12T17:25:00Z', '2026-09-12T17:30:00Z', '2026-09-12T18:00:00Z']) assert.equal(nextCardPlan([reachLater, nextC], at(iso)).order_id, 'C', iso);
+  // A planned row with a leave-by beats one without; without any, the first planned row.
+  const noLeave = { order_id: 'job-3', state: 'planned', leave_by_at: null };
+  assert.equal(nextCardPlan([noLeave, job2], at('2026-09-12T13:00:00Z')).order_id, 'job-2');
+  assert.equal(nextCardPlan([noLeave], at('2026-09-12T13:00:00Z')).order_id, 'job-3');
+  // Any other state is never followed.
+  assert.equal(nextCardPlan([{ ...job1, state: 'closed' }, { ...job2, state: 'no_route' }], at('2026-09-12T13:00:00Z')), null);
+  pass('nextCardPlan: an arrived job for 30 minutes after its stamp (less when the next job must leave within 15 minutes: garage leave-by, or its ETA once its boxes are on the van), then the next planned job by leave-by; unstamped arrivals and other states never');
+}
 
 // ── 10c. cardJobTag never carries an email, a phone or a dollar ─────
 assert.equal(cardJobTag(ORDER, PLAN.dest_address), 'Canelle / Pridwin');
@@ -306,7 +484,7 @@ assert.deepEqual(buildLiveActivityContentState(lateCard.status, 0, REPORT, 'ny',
 const etaCard = dc({ movement: 'departed', etaMs: T('2026-09-12T20:45:00Z') });
 assert.deepEqual(buildLiveActivityContentState(etaCard.status, 0, REPORT, 'ny', etaCard), {
   status: 'ETA 4:45p · Pridwin', statusMinutes: 0, lastReportISO: REPORT, marketLabel: 'NJ',
-  stage: 'enroute', headline: 'ETA 4:45 PM', jobTag: 'Canelle / Pridwin', leaveByISO: '2026-09-12T14:55:00.000Z', etaISO: '2026-09-12T20:45:00.000Z',
+  stage: 'enroute', headline: 'ETA 4:45 | due 3:30', jobTag: 'Canelle / Pridwin', leaveByISO: '2026-09-12T14:55:00.000Z', etaISO: '2026-09-12T20:45:00.000Z',
 });
 // The key order is fixed: the update path fingerprints the JSON text.
 assert.deepEqual(Object.keys(buildLiveActivityContentState(etaCard.status, 0, REPORT, 'ny', etaCard)),
@@ -415,7 +593,8 @@ assert.equal(onShiftLine({ market: 'ny', onShift: [{ name: 'Jayden Martin', gpsS
 assert.equal(onShiftLine({ market: 'ny', onShift: [jayden], unreachable: [], ack: { kind: 'on_my_way', name: 'Jayden Martin', atIso: '2026-09-12T16:14:00Z' } }), 'Jayden Martin, clocked in at 12:12 PM, not seen at the garage. Jayden tapped On my way at 12:14 PM');
 assert.equal(departureAlertTexts(PLAN, ORDER, { ...NOBODY, stage: 'late', index: 120, nowMs: now }).title, 'Late 2h: Canelle / Pridwin');
 t = departureAlertTexts(PLAN, ORDER, { market: 'ny', stage: 'running_late', nowMs: now, onShift: [jayden], unreachable: [], etaMs: T('2026-09-12T20:45:00Z') });
-assert.equal(t.body, 'Jayden Martin ETA 4:45 PM, needed 3:30 PM (1h 15m late). Call the venue.');
+assert.equal(t.title, 'Running late: Canelle / Pridwin');
+assert.equal(t.body, 'ETA 4:45 PM, due 3:30 PM. Call the venue from HC Field.');
 t = departureAlertTexts(PLAN, ORDER, { ...NOBODY, stage: 'missed', nowMs: T('2026-09-12T19:45:00Z') });
 assert.equal(t.title, 'ARRIVAL MISSED: Canelle / Pridwin');
 assert.equal(t.body, 'It is 3:45 PM. The coconuts were needed at 3:30 PM at Pridwin Hotel, Shelter Island, NY, and nobody has left the NJ garage. Call the venue now.');
@@ -442,7 +621,103 @@ const vegasPlan = { ...PLAN, market: 'vegas', origin_label: 'where Lian clocked 
 t = departureAlertTexts(vegasPlan, { client_name: 'Dana Ruiz', venue: 'Wynn' }, { market: 'vegas', stage: 'leave_now', nowMs: T('2026-09-12T19:30:00Z'), onShift: [], unreachable: [] });
 assert.equal(t.body, 'Leave-by 12:30 PM PT is now. Arrive 2:00 PM PT at Wynn, Las Vegas, NV. 30m. On shift (Vegas): nobody clocked in.');
 for (const text of [t.body, t.title]) { assert.ok(!text.includes('@')); assert.ok(!/\d{3}[\s.-]\d{3}[\s.-]\d{4}/.test(text)); assert.ok(!text.includes('$')); }
+// A clock-in origin reads without 'the' in the late, moving and missed
+// words too (ninth review: 'Nobody has left the where Lian clocked in').
+const vegasOrder = { client_name: 'Dana Ruiz', venue: 'Wynn' };
+const vLate = departureAlertTexts(vegasPlan, vegasOrder, { market: 'vegas', stage: 'late', index: 10, nowMs: T('2026-09-12T19:40:00Z'), onShift: [], unreachable: [] });
+assert.ok(vLate.body.startsWith('Nobody has left where Lian clocked in. Leaving now arrives'), vLate.body);
+const vMissed = departureAlertTexts(vegasPlan, vegasOrder, { market: 'vegas', stage: 'missed', nowMs: T('2026-09-12T21:15:00Z'), onShift: [], unreachable: [] });
+assert.ok(vMissed.body.includes('and nobody has left where Lian clocked in. Call the venue now.'), vMissed.body);
+const vMoving = departureAlertTexts(vegasPlan, vegasOrder, { market: 'vegas', stage: 'moving_no_pickup', nowMs: T('2026-09-12T19:40:00Z'), onShift: [{ name: 'Lian Alpuerto' }], unreachable: [] });
+assert.ok(vMoving.body.includes('has not been seen at where Lian clocked in, where the boxes are.'), vMoving.body);
+for (const text of [vLate.body, vMissed.body, vMoving.body]) assert.ok(!/the where/.test(text), text);
+assert.ok(departureAlertTexts(PLAN, ORDER, { ...NOBODY, stage: 'late', index: 30, nowMs: T('2026-09-12T16:35:00Z') }).body.startsWith('Nobody has left the NJ garage.'));
 pass('departureAlertTexts: heads_up, leave_now, late, running_late, missed (claim and no claim), moving_no_pickup, crew_ack, cannot_plan, Vegas, alt/multi/unsilenced tails, no contact details');
+// ── 14c. running late names the site contact only behind the phone's gate ──
+// The same gate the phone uses before it shows a driver the contact
+// (order-delivery-details.js confirmedDeliveryWindow): confirmed, stamped,
+// a window, the order's own day, and a checked invoice that agrees.
+{
+  const DR = { source: 'owner', status: 'confirmed', checked_at: '2026-09-10T15:00:00Z', date: '2026-09-12', window: '3:30 PM', contact_name: 'Maria Lopez', contact_phone: '(631) 555-0199' };
+  const SAME_DAY = { ...ORDER, delivery_at_utc: '2026-09-12T00:00:00+00:00', delivery_request: DR };
+  const withDr = (extra) => ({ ...SAME_DAY, delivery_request: { ...DR, ...extra } });
+  const CHECKED = { source: 'quickbooks', read_status: 'complete', invoice_id: 'test-invoice-1', checked_at: '2026-09-10T15:00:00Z', delivery_date: '2026-09-12', delivery_window: '3:30  pm' };
+  const late = (order, plan = PLAN) => departureAlertTexts(plan, order, { market: 'ny', stage: 'running_late', nowMs: now, onShift: [jayden], unreachable: [], etaMs: T('2026-09-12T20:45:00Z') }).body;
+  const named = 'ETA 4:45 PM, due 3:30 PM. Call Maria from HC Field.';
+  const venue = 'ETA 4:45 PM, due 3:30 PM. Call the venue from HC Field.';
+  assert.equal(late(SAME_DAY), named);
+  // An emailed time Sidd confirmed counts like his own entry (the phone's rule).
+  assert.equal(late(withDr({ source: 'email' })), named);
+  // The order's day falls back to event_start_at, as on the phone.
+  assert.equal(late({ ...SAME_DAY, delivery_at_utc: null, event_start_at: '2026-09-12T00:00:00+00:00' }), named);
+  // A checked invoice that agrees (same day; same window up to case and spaces) keeps the name.
+  assert.equal(late({ ...SAME_DAY, invoice_fulfillment: CHECKED }), named);
+  // An invoice that was not fully checked, or is linked to another invoice, is not read, as on the phone.
+  assert.equal(late({ ...SAME_DAY, invoice_fulfillment: { ...CHECKED, read_status: 'partial', delivery_date: '2026-09-13' } }), named);
+  assert.equal(late({ ...SAME_DAY, external_invoice_id: 'test-invoice-2', invoice_fulfillment: { ...CHECKED, delivery_window: '4 PM' } }), named);
+  const closed = [
+    ['still requested', withDr({ status: 'requested' })],
+    ['conflict', withDr({ status: 'conflict' })],
+    ['unknown source', withDr({ source: 'robot' })],
+    ['no checked_at', withDr({ checked_at: '' })],
+    ['bad checked_at', withDr({ checked_at: 'not a time' })],
+    ['no window', withDr({ window: '   ' })],
+    ['another day', withDr({ date: '2026-09-13' })],
+    ['impossible day', withDr({ date: '2026-02-30' })],
+    ['no day on the request', withDr({ date: undefined })],
+    ['no day on the order', { ...SAME_DAY, delivery_at_utc: null, event_start_at: null }],
+    ['checked invoice on another day', { ...SAME_DAY, invoice_fulfillment: { ...CHECKED, delivery_date: '2026-09-13' } }],
+    ['checked invoice with a bad day', { ...SAME_DAY, invoice_fulfillment: { ...CHECKED, delivery_date: '2026-9-12' } }],
+    ['checked invoice with another window', { ...SAME_DAY, invoice_fulfillment: { ...CHECKED, delivery_window: '4 PM' } }],
+    ['linked invoice with another window', { ...SAME_DAY, external_invoice_id: 'test-invoice-1', invoice_fulfillment: { ...CHECKED, delivery_window: '4 PM' } }],
+    ['request is a string', { ...SAME_DAY, delivery_request: 'Maria Lopez' }],
+    ['request is an array', { ...SAME_DAY, delivery_request: [DR] }],
+    ['first word is a phone', withDr({ contact_name: '917-555-0142 Maria' })],
+    ['first word is an email', withDr({ contact_name: 'maria@example.invalid' })],
+    ['blank name', withDr({ contact_name: '   ' })],
+    ['no name', withDr({ contact_name: undefined })],
+    ['name is not text', withDr({ contact_name: 42 })],
+    ['no order', null],
+  ];
+  for (const [why, order] of closed) assert.equal(late(order), venue, why);
+  assert.equal(confirmedSameDayRequest(SAME_DAY), DR);
+  assert.equal(confirmedSameDayRequest(withDr({ status: 'requested' })), null);
+  // Only the first word, punctuation trimmed: never the surname or a number.
+  assert.equal(confirmedContactFirstName(withDr({ contact_name: '  Maria,  Lopez 631-555-0199' })), 'Maria');
+  assert.equal(confirmedContactFirstName(withDr({ contact_name: "O'Brien" })), "O'Brien");
+  // A title or a lead word is skipped, a role is no name at all (review
+  // nit, 2026-12-07): never 'Call Dr from HC Field' or 'Ask for Front'.
+  for (const [name, first] of [
+    ['Dr. Sam Lee', 'Sam'], ['Mrs Maria Lopez', 'Maria'], ['Chef Ana', 'Ana'], ['Ask for Dr. Sam', 'Sam'],
+    ['Call Maria (planner)', 'Maria'], ['"Maria" Lopez', 'Maria'],
+    ['Dr.', ''], ['the front desk', ''], ['Front Desk', ''], ['Security', ''], ['Ask for the manager', ''],
+    ['Venue Manager', ''], ['TBD', ''], ['n/a', ''], ['Concierge', ''],
+    // Twelfth review (2026-12-12): a venue noun where the name should be is no name.
+    ['Loading Dock Maria', ''], ['Dock Maria', ''], ['Valet Sam', ''], ['Parking Garage Lee', ''], ['Hotel Manager Jo', ''], ['Marketing Dept Ana', ''],
+    ['Dockery Smith', 'Dockery'], ['Baylor Reed', 'Baylor'], ['Guest Services', ''], ['Maria Dock', 'Maria'],
+    // Fourth review (2026-12-07): a role phrase with its own first word.
+    ['Event manager Maria', ''], ['Catering Manager', ''], ['Property manager', ''], ['Wedding planner Jess', ''],
+    ['Banquet captain Tom', ''], ['Events team', ''], ['Maria Lopez', 'Maria'], ['Eve Smith', 'Eve'],
+    // Fifth review (2026-12-07): a field label or access word where the
+    // name should be is no name ('Ask for Cell' never prints).
+    ['Cell 631-555-0144', ''], ['Mobile: 631 555 0144', ''], ['Phone 6315550144', ''], ['Gate code 4417', ''],
+    ['Day-of contact Maria', ''], ['Point of contact Maria', ''], ['POC Maria', ''], ['Code 4417', ''],
+    ['Grace Kim', 'Grace'], ['Hunter Lee', 'Hunter'], ['Chase Ruiz', 'Chase'], ['Rose Park', 'Rose'], ['Sky Chen', 'Sky'],
+  ]) assert.equal(confirmedContactFirstName(withDr({ contact_name: name })), first, name);
+  assert.equal(late(withDr({ contact_name: 'Dr. Sam Lee' })), 'ETA 4:45 PM, due 3:30 PM. Call Sam from HC Field.');
+  assert.equal(late(withDr({ contact_name: 'the front desk' })), venue);
+  // 'due' is the alarm's time: an earlier undecided coordinator time wins.
+  assert.equal(late(SAME_DAY, { ...PLAN, alt_arrive_at: '2026-09-12T17:00:00.000Z' }), 'ETA 4:45 PM, due 2:00 PM. Call Maria from HC Field.');
+  assert.equal(late(SAME_DAY, { ...PLAN, alt_arrive_at: '2026-09-12T21:00:00.000Z' }), named);
+  // Vegas prints Pacific with PT, as every Vegas banner does.
+  const vegas = departureAlertTexts({ ...PLAN, market: 'vegas', arrive_at: '2026-09-12T21:00:00.000Z' }, { client_name: 'Dana Ruiz', venue: 'Wynn' }, { market: 'vegas', stage: 'running_late', nowMs: now, onShift: [], unreachable: [], etaMs: T('2026-09-12T21:30:00Z') });
+  assert.equal(vegas.body, 'ETA 2:30 PM PT, due 2:00 PM PT. Call the venue from HC Field.');
+  for (const order of [SAME_DAY, withDr({ contact_name: '917-555-0142 Maria' })]) {
+    const body = late(order);
+    assert.ok(!/555|0199|0142|Lopez|@/.test(body), body);
+  }
+  pass('running late: "ETA, due" with the alarm time; "Call Maria" only behind the phone\'s confirmed same-day gate, else the venue; never a number or a surname');
+}
 
 // ── 15. dayBeforeLines ──────────────────────────────────────────────
 const orders = [
@@ -484,6 +759,139 @@ assert.ok(enc.encode(many.teamBody).length <= 1500);
 assert.ok(many.manageBody.includes('15 stops in NY tomorrow') || many.manageBody.includes('… plus'));
 for (const text of [db.manageBody, db.teamBody]) { assert.ok(!text.includes('@')); assert.ok(!text.includes('$')); }
 pass('dayBeforeLines: the manage body byte for byte, the crew body, the alt-time crew line, the 1,500-byte cap');
+
+// ── 15c. The crew's day-before line: 'Ask for' and the notes pointer (A4) ──
+// Both only behind the phone's confirmed same-day gate. The name is its
+// first word, digit-filtered; the notes' text never leaves hasDropoffNotes,
+// which answers only whether they are there and not blank. The pointer
+// also waits for the CREW_NOTES_POINTER switch (opts.notesPointer), off
+// until the HC Field build that shows the notes is on the crew's phones
+// (review nit, 2026-12-07). The owner's body is unchanged.
+{
+  const NOTES = 'Loading dock behind the kitchen, door code 8812, ask security at 212-555-0177';
+  const DR = { source: 'owner', status: 'confirmed', checked_at: '2026-09-10T15:00:00Z', date: '2026-09-12', window: '3:30 PM', contact_name: 'Maria Lopez', contact_phone: '(631) 555-0199', dropoff_notes: NOTES };
+  const SAME_DAY = { ...ORDER, delivery_at_utc: '2026-09-12T00:00:00+00:00', delivery_request: DR };
+  const withDr = (extra) => ({ ...SAME_DAY, delivery_request: { ...DR, ...extra } });
+  const CHECKED = { source: 'quickbooks', read_status: 'complete', invoice_id: 'test-invoice-1', checked_at: '2026-09-10T15:00:00Z', delivery_date: '2026-09-12', delivery_window: '3:30 PM' };
+  const lines = (order, plan = PLAN, notesPointer = true) => dayBeforeLines('ny', [order], new Map([[order.id, plan]]), [], [], [], { day: '2026-09-12', notesPointer });
+  const team = (order, plan) => lines(order, plan).teamBody;
+  const base = '• Abigail Canelle · Pridwin Hotel, Shelter Island, NY · arrive 3:30 PM · leave NJ garage by 10:55 AM (3h 05m incl. ferry + 1h buffer) · 100 coconuts: brand and box them TODAY (Fri)';
+  assert.equal(team(SAME_DAY), base + ' · Ask for Maria · Drop-off notes in the app');
+  // With a contact and no notes, or notes and no contact.
+  const noNotes = { ...DR };
+  delete noNotes.dropoff_notes;
+  assert.equal(team({ ...SAME_DAY, delivery_request: noNotes }), base + ' · Ask for Maria');
+  assert.equal(team(withDr({ contact_name: undefined })), base + ' · Drop-off notes in the app');
+  // Neither: the line is exactly the old one.
+  const bare = { ...noNotes };
+  delete bare.contact_name;
+  assert.equal(team({ ...SAME_DAY, delivery_request: bare }), base);
+  // A checked invoice that agrees keeps both.
+  assert.equal(team({ ...SAME_DAY, invoice_fulfillment: CHECKED }), base + ' · Ask for Maria · Drop-off notes in the app');
+  // Outside the gate there is neither: still requested, another day, a
+  // checked invoice that disagrees on the window or the day, no order day.
+  for (const [why, order] of [
+    ['still requested', withDr({ status: 'requested' })],
+    ['another day', withDr({ date: '2026-09-13' })],
+    ['invoice window differs', { ...SAME_DAY, invoice_fulfillment: { ...CHECKED, delivery_window: '4 PM' } }],
+    ['invoice day differs', { ...SAME_DAY, invoice_fulfillment: { ...CHECKED, delivery_date: '2026-09-13' } }],
+    ['no order day', { ...ORDER, delivery_request: DR }],
+  ]) assert.equal(team(order), base, why);
+  // A phone typed as the name is dropped; the notes pointer stays.
+  assert.equal(team(withDr({ contact_name: '917-555-0142 Maria' })), base + ' · Drop-off notes in the app');
+  // Blank notes never point (review nit, 2026-12-07): empty, spaces, null
+  // or not text is no notes, so the crew are never sent to an empty box.
+  for (const blank of ['', '   ', '\t', null, 42, { text: NOTES }]) {
+    assert.equal(team(withDr({ dropoff_notes: blank })), base + ' · Ask for Maria', JSON.stringify(blank));
+  }
+  // The switch: off (the default, any value but true) means no pointer
+  // even with notes; the name is unaffected.
+  assert.equal(lines(SAME_DAY, PLAN, false).teamBody, base + ' · Ask for Maria');
+  assert.equal(lines(SAME_DAY, PLAN, 'on').teamBody, base + ' · Ask for Maria');
+  assert.equal(dayBeforeLines('ny', [SAME_DAY], new Map([[SAME_DAY.id, PLAN]]), [], [], [], { day: '2026-09-12' }).teamBody, base + ' · Ask for Maria');
+  assert.equal(lines(withDr({ contact_name: undefined }), PLAN, false).teamBody, base);
+  for (const [env, on] of [
+    [{ CREW_NOTES_POINTER: 'on' }, true], [{ CREW_NOTES_POINTER: ' ON ' }, true],
+    [{ CREW_NOTES_POINTER: 'off' }, false], [{ CREW_NOTES_POINTER: 'true' }, false], [{ CREW_NOTES_POINTER: '' }, false],
+    [{}, false], [null, false], [undefined, false],
+  ]) assert.equal(crewNotesPointerOn(env), on, JSON.stringify(env));
+  // With an undecided coordinator time the caveat stays last.
+  const altTeam = team(SAME_DAY, { ...PLAN, alt_arrive_at: '2026-09-12T18:00:00.000Z', leave_by_at: '2026-09-12T13:25:00.000Z' });
+  assert.ok(altTeam.includes(' · Ask for Maria · Drop-off notes in the app · time not final (crew time 2:00 PM from a coordinator email'), altTeam);
+  // The owner and manager body is unchanged.
+  const both = lines(SAME_DAY);
+  assert.equal(both.manageBody, lines(ORDER).manageBody);
+  // No digit from the contact or the notes, no surname and no note words, in any body.
+  for (const text of [both.manageBody, both.teamBody, altTeam, team(withDr({ contact_name: '917-555-0142 Maria' }))]) {
+    assert.ok(!/631|555|0199|8812|212|0177|917|0142/.test(text), text);
+    assert.ok(!/Lopez|loading dock|door code|security|kitchen/i.test(text), text);
+  }
+  pass('day-before crew line: "Ask for Maria" and "Drop-off notes in the app" only behind the confirmed same-day gate, the pointer only for non-blank notes with the switch on; never a number, a surname or the notes');
+}
+
+// ── 15b. The on-site location mirror never reaches a banner (2026-12-07) ─
+// Migration 038 copies delivery_request.location into orders.venue while
+// it is set and keeps the old venue in venue_before. A location can hold a
+// gate code and a phone number. Banners print venue_before (or 'the
+// venue') instead; tags never carry a digit; routing still uses the text.
+{
+  const LOC = 'Back gate code 4417, call Sam 917-555-0142, Southampton NY';
+  const mirrorRequest = { date: '2026-09-12', window: '2:00 PM', status: 'confirmed', source: 'owner', checked_at: '2026-09-10T12:00:00Z', location: LOC, venue_before: 'Seaside Club, Southampton, NY' };
+  const mirrorOrder = { id: 'mirror-1', client_name: 'Dana Ruiz', venue: LOC, coconuts_qty: 60, stage: 'paid_full', delivery_request: mirrorRequest };
+  const noBefore = { ...mirrorOrder, delivery_request: { ...mirrorRequest, venue_before: null } };
+  const mirrorPlan = { ...PLAN, dest_address: LOC, venue: LOC };
+  // Routing is unchanged: the router still gets the location text.
+  assert.equal(departureDestination(mirrorOrder).address, LOC);
+  assert.equal(departureDestination(mirrorOrder).usable, true);
+  assert.equal(bannerPlace(mirrorOrder, LOC), 'Seaside Club, Southampton, NY');
+  assert.equal(bannerPlace(mirrorOrder, '  back GATE code 4417,  call Sam 917-555-0142, Southampton NY '), 'Seaside Club, Southampton, NY');
+  assert.equal(bannerPlace(noBefore, LOC), 'the venue');
+  assert.equal(bannerPlace(mirrorOrder, 'Pridwin Hotel, Shelter Island, NY'), 'Pridwin Hotel, Shelter Island, NY');
+  assert.equal(bannerPlace(ORDER, 'Seaside Club, Southampton, NY'), 'Seaside Club, Southampton, NY', 'no request on the order: a clean text stays');
+  // Review fix 2026-12-07: access details never print, request or not; the clean venue does.
+  assert.equal(bannerPlace(ORDER, LOC), 'Pridwin Hotel', 'no request, but a gate code and a cell: the clean venue');
+  assert.equal(tagPlace(mirrorOrder, LOC), 'Seaside Club, Southampton, NY');
+  assert.equal(tagPlace(noBefore, LOC), '');
+  const texts = [];
+  let mt = departureAlertTexts(mirrorPlan, mirrorOrder, { ...NOBODY, stage: 'leave_now', nowMs: T('2026-09-12T14:55:00Z') });
+  assert.equal(mt.title, 'LEAVE NOW: Ruiz / Seaside');
+  assert.equal(mt.body, 'Leave-by 10:55 AM is now. Arrive 3:30 PM at Seaside Club, Southampton, NY. 3h 05m + ferry. On shift (NY): nobody clocked in.');
+  texts.push(mt.title, mt.body);
+  mt = departureAlertTexts(mirrorPlan, noBefore, { ...NOBODY, stage: 'missed', nowMs: T('2026-09-12T19:45:00Z') });
+  assert.equal(mt.title, 'ARRIVAL MISSED: Ruiz');
+  assert.equal(mt.body, 'It is 3:45 PM. The coconuts were needed at 3:30 PM at the venue, and nobody has left the NJ garage. Call the venue now.');
+  texts.push(mt.title, mt.body);
+  mt = departureAlertTexts({ ...mirrorPlan, state: 'no_address' }, mirrorOrder, { ...NOBODY, stage: 'cannot_plan' });
+  assert.equal(mt.body, 'Address "Seaside Club, Southampton, NY" is incomplete (no town or state); fix it on the invoice.');
+  texts.push(mt.title, mt.body);
+  for (const stage of ['heads_up', 'late', 'moving_no_pickup', 'running_late', 'crew_ack']) {
+    const x = departureAlertTexts(mirrorPlan, mirrorOrder, { ...NOBODY, stage, index: 30, minutesToLeave: 30, nowMs: now, etaMs: T('2026-09-12T20:45:00Z'), ack: { kind: 'on_my_way', name: 'Jayden Martin', atIso: '2026-09-12T16:14:00Z' } });
+    texts.push(x.title, x.body);
+  }
+  const mdb = dayBeforeLines('ny', [mirrorOrder, { ...mirrorOrder, id: 'mirror-2' }], new Map([['mirror-1', mirrorPlan], ['mirror-2', { state: 'no_address', dest_address: LOC }]]), [], [], [], { day: '2026-09-12' });
+  assert.ok(mdb.manageBody.startsWith('• Dana Ruiz · Seaside Club, Southampton, NY · arrive 3:30 PM'), mdb.manageBody);
+  assert.ok(mdb.manageBody.includes('• NO ADDRESS: Dana Ruiz (venue: Seaside Club, Southampton, NY, incomplete)'), mdb.manageBody);
+  assert.ok(mdb.teamBody.startsWith('• Dana Ruiz · Seaside Club, Southampton, NY · arrive 3:30 PM'), mdb.teamBody);
+  texts.push(mdb.title, mdb.manageBody, mdb.teamBody);
+  const mc = departureCard({ plan: mirrorPlan, nowMs: T('2026-09-12T15:00:00Z'), movement: 'nobody', etaMs: null, market: 'ny', order: mirrorOrder });
+  assert.equal(mc.status, 'LEAVE NOW · Seaside');
+  assert.equal(mc.jobTag, 'Ruiz / Seaside');
+  // Without venue_before the card tag drops the venue word entirely.
+  const mc2 = departureCard({ plan: mirrorPlan, nowMs: T('2026-09-12T15:00:00Z'), movement: 'nobody', etaMs: null, market: 'ny', order: noBefore });
+  assert.equal(mc2.status, 'LEAVE NOW');
+  assert.equal(mc2.jobTag, 'Ruiz');
+  texts.push(mc.status, mc.headline, mc.jobTag, mc2.status, mc2.jobTag);
+  for (const text of texts) {
+    assert.ok(!/4417|917|555|0142/.test(text), 'location digits leaked: ' + text);
+    assert.ok(!/gate code|call Sam/i.test(text), 'location words leaked: ' + text);
+    assert.ok(!text.includes('@') && !/\d{3}[\s.-]\d{3}[\s.-]\d{4}/.test(text), text);
+  }
+  // The digit filter on its own: a street number or a code is never a tag word.
+  assert.equal(departureCard({ plan: { ...PLAN, venue: '1200 Ocean Rd' }, nowMs: T('2026-09-12T15:00:00Z'), movement: 'nobody', market: 'ny', order: null }).status, 'LEAVE NOW · Ocean');
+  assert.equal(departureAlertTexts(PLAN, { client_name: 'Dana Ruiz', venue: '4417 Gate' }, { ...NOBODY, stage: 'leave_now', nowMs: T('2026-09-12T14:55:00Z') }).title, 'LEAVE NOW: Ruiz / Gate');
+  assert.equal(departureAlertTexts(PLAN, { client_name: 'Dana Ruiz', venue: '4417' }, { ...NOBODY, stage: 'leave_now', nowMs: T('2026-09-12T14:55:00Z') }).title, 'LEAVE NOW: Ruiz');
+  pass('location mirror: banners print venue_before or "the venue", tags drop digits and the mirror, routing still gets the text');
+}
 
 // ── 15d. No '+1h buffer' words when the leave-by carries no hour ───
 // Sidd, 2026-12-10: "we already added the 1 hour buffer to the delivery
@@ -537,6 +945,119 @@ pass('dayBeforeLines: the manage body byte for byte, the crew body, the alt-time
   assert.equal(planAlarmMs({ ...appJob, alt_arrive_at: '2026-12-11T16:30:00.000Z' }), T('2026-12-11T16:30:00.000Z'));
   assert.equal(planAlarmMs(null), null);
   pass('no "+1h buffer" words without the hour: a time set in the app (the Dec 11 job, leave 10:53 AM, 1h 07m) and an earlier coordinator time print the drive alone (ferry words kept); the customer\'s own time, an older row and a later coordinator time keep the hour, and the alt line names the real alarm time');
+}
+
+// ── 16. Twelfth review (2026-12-12): one clock, the stamp's window, two-point departure ──
+{
+  const WX = await import('./worker.js');
+  // (1) One clock. A cushioned job (the customer's own time, buffer 3600) with an
+  // undecided coordinator time: the alarm counts to the EARLIER of the time on
+  // file and the coordinator's crew time plus its hour. Every printed 'due' and
+  // 'needed' reads that one clock (the card, running late, ARRIVAL MISSED), and
+  // the card reader asks for buffer_seconds (see the scan test).
+  const cushioned = { ...PLAN, buffer_seconds: 3600, alt_arrive_at: '2026-09-12T17:30:00.000Z' };
+  const etaMs = T('2026-09-12T20:05:00Z');
+  assert.equal(departureCard({ plan: cushioned, nowMs: T('2026-09-12T17:00:00Z'), movement: 'departed', etaMs: T('2026-09-12T18:00:00Z'), market: 'ny', order: null }).headline, 'ETA 2:00 | due 2:30');
+  assert.equal(departureCard({ plan: { ...cushioned, alt_arrive_at: '2026-09-12T18:30:00.000Z' }, nowMs: T('2026-09-12T17:00:00Z'), movement: 'departed', etaMs: T('2026-09-12T18:00:00Z'), market: 'ny', order: null }).headline, 'ETA 2:00 | due 3:30');
+  assert.equal(departureCard({ plan: { ...cushioned, alt_arrive_at: '2026-09-12T17:30:00.000Z' }, nowMs: T('2026-09-12T18:36:00Z'), movement: 'departed', etaMs: T('2026-09-12T19:00:00Z'), market: 'ny', order: null }).headline, 'Late 6m');
+  let rl = departureAlertTexts(cushioned, ORDER, { ...NOBODY, stage: 'running_late', etaMs, nowMs: T('2026-09-12T19:00:00Z') });
+  assert.ok(rl.body.startsWith('ETA 4:05 PM, due 2:30 PM.'), rl.body);
+  rl = departureAlertTexts({ ...cushioned, alt_arrive_at: '2026-09-12T18:30:00.000Z' }, ORDER, { ...NOBODY, stage: 'running_late', etaMs, nowMs: T('2026-09-12T19:00:00Z') });
+  assert.ok(rl.body.startsWith('ETA 4:05 PM, due 3:30 PM.'), rl.body);
+  const ms = departureAlertTexts(cushioned, ORDER, { ...NOBODY, stage: 'missed', nowMs: T('2026-09-12T18:45:00Z') });
+  assert.ok(ms.body.includes('needed at 2:30 PM'), ms.body);
+  // An owner time (buffer 0) with a coordinator time is the plain earlier of the two.
+  const ownerAlt = { ...PLAN, buffer_seconds: 0, arrive_at: '2026-09-12T18:30:00.000Z', alt_arrive_at: '2026-09-12T18:00:00.000Z' };
+  assert.equal(departureCard({ plan: ownerAlt, nowMs: T('2026-09-12T17:00:00Z'), movement: 'departed', etaMs: T('2026-09-12T17:48:00Z'), market: 'ny', order: null }).headline, 'ETA 1:48 | due 2:00');
+
+  // (2) A late job is not hidden by an earlier-reached cushioned job. Job A is
+  // the customer's own 3:00 PM (crew time 2:00 PM), reached 2:05 PM. Job B is a
+  // time set in the app, 2:30 PM crew time (buffer 0), still planned. B is
+  // earlier than A on the customer clock but LATER on the crew clock, so the
+  // crew has not passed it: the card must show B (before: nothing at 2:40 PM).
+  const A = { order_id: 'A', state: 'arrived', buffer_seconds: 3600, arrive_at: '2026-09-12T19:00:00Z', leave_by_at: '2026-09-12T17:00:00Z', movement: 'arrived', alerts: { arrived_at: '2026-09-12T18:05:00Z' } };
+  const B = { order_id: 'B', state: 'planned', buffer_seconds: 0, arrive_at: '2026-09-12T18:30:00Z', leave_by_at: '2026-09-12T17:30:00Z', movement: 'nobody', alerts: {} };
+  for (const now of ['2026-09-12T18:10:00Z', '2026-09-12T18:40:00Z']) assert.equal(nextCardPlan([A, B], T(now)).order_id, 'B', now);
+  assert.equal(nextCardPlan([B, A], T('2026-09-12T18:40:00Z')).order_id, 'B');
+  // Earlier on BOTH clocks (a cushioned job the crew skipped) stays hidden.
+  const skipped = { ...B, buffer_seconds: 3600, arrive_at: '2026-09-12T18:00:00Z' };
+  assert.equal(nextCardPlan([A, skipped], T('2026-09-12T18:40:00Z')), null);
+  // The control (A is an owner crew time too): B shows, as before.
+  assert.equal(nextCardPlan([{ ...A, buffer_seconds: 0, arrive_at: '2026-09-12T18:00:00Z' }, B], T('2026-09-12T18:40:00Z')).order_id, 'B');
+
+  // (3) The departure stamp counts only for its window: the drive, the ferry
+  // allowance and half an hour. No ferry, 1h drive, stamp 12:45 PM ET (16:45Z).
+  assert.equal(WX.DEPARTURE_STAMP_MARGIN_MS, 30 * MIN);
+  const stamp = { alerts: { left_garage_at: '2026-09-12T16:45:00.000Z' }, drive_seconds: 3600, has_ferry: false };
+  assert.equal(WX.departureStampActive(stamp, T('2026-09-12T18:15:00Z')), true);
+  assert.equal(WX.departureStampActive(stamp, T('2026-09-12T18:15:01Z')), false);
+  assert.equal(WX.departureStampActive({ ...stamp, has_ferry: true }, T('2026-09-12T18:45:00Z')), true);
+  assert.equal(WX.departureStampActive({ ...stamp, has_ferry: true }, T('2026-09-12T18:45:01Z')), false);
+  assert.equal(WX.departureStampActive({ ...stamp, drive_seconds: null }, T('2026-09-12T17:00:00Z')), false);
+  assert.equal(WX.departureStampActive({ ...stamp, drive_seconds: undefined }, T('2026-09-12T17:00:00Z')), false);
+  assert.equal(WX.departureStampActive({ ...stamp, alerts: {} }, T('2026-09-12T17:00:00Z')), false);
+  assert.equal(WX.departureStampActive({ ...stamp, alerts: { left_garage_at: 'soon' } }, T('2026-09-12T17:00:00Z')), false);
+  assert.equal(WX.departureStampActive(stamp), true);
+  assert.equal(boxesOnVan({ ...stamp, movement: 'unknown' }, T('2026-09-12T18:00:00Z')), true);
+  assert.equal(boxesOnVan({ ...stamp, movement: 'unknown' }, T('2026-09-12T19:00:00Z')), false);
+  assert.equal(boxesOnVan({ ...stamp, movement: 'departed' }, T('2026-09-12T23:00:00Z')), true);
+  assert.equal(boxesOnVan({ ...stamp, movement: 'nobody' }, T('2026-09-12T17:00:00Z')), false);
+  // Thirteenth review (2026-12-12): the stamp ALSO stops 10 minutes after the
+  // later of the stamp and the garage leave-by, however long the drive is.
+  // An uncorroborated stamp cannot tell an errand from a real trip, so the
+  // late ladder resumes within minutes of leave-by. Leave-by 18:25Z,
+  // a 3h05 drive and a ferry, errand stamp 18:00Z.
+  assert.equal(WX.DEPARTURE_STAMP_AFTER_LEAVE_BY_MS, 10 * MIN);
+  const long = { alerts: { left_garage_at: '2026-09-12T18:00:00.000Z' }, drive_seconds: 11100, has_ferry: true, leave_by_at: '2026-09-12T18:25:00Z' };
+  assert.equal(WX.departureStampActive(long, T('2026-09-12T18:35:00Z')), true);
+  assert.equal(WX.departureStampActive(long, T('2026-09-12T18:35:01Z')), false);
+  assert.equal(WX.departureStampActive(long, T('2026-09-12T22:00:00Z')), false);
+  // Without leave_by_at (older callers) the drive window alone applies.
+  assert.equal(WX.departureStampActive({ ...long, leave_by_at: undefined }, T('2026-09-12T22:00:00Z')), true);
+  assert.equal(WX.departureStampActive({ ...long, leave_by_at: null }, T('2026-09-12T22:00:00Z')), true);
+  // An unreadable leave-by counts for nothing (the safe side).
+  assert.equal(WX.departureStampActive({ ...long, leave_by_at: 'soon' }, T('2026-09-12T18:10:00Z')), false);
+  // A stamp placed AFTER leave-by gets its own 10 minutes.
+  assert.equal(WX.departureStampActive({ ...long, alerts: { left_garage_at: '2026-09-12T19:00:00.000Z' } }, T('2026-09-12T19:10:00Z')), true);
+  assert.equal(WX.departureStampActive({ ...long, alerts: { left_garage_at: '2026-09-12T19:00:00.000Z' } }, T('2026-09-12T19:10:01Z')), false);
+  // A short drive keeps its own, shorter window.
+  assert.equal(WX.departureStampActive({ ...long, drive_seconds: 600, has_ferry: false, leave_by_at: '2026-09-12T18:35:00Z' }, T('2026-09-12T18:40:00Z')), true);
+  assert.equal(WX.departureStampActive({ ...long, drive_seconds: 600, has_ferry: false, leave_by_at: '2026-09-12T18:35:00Z' }, T('2026-09-12T18:40:01Z')), false);
+  // boxesOnVan reads the cap too, and a live GPS 'departed' never needs it.
+  assert.equal(boxesOnVan({ ...long, movement: 'unknown' }, T('2026-09-12T18:30:00Z')), true);
+  assert.equal(boxesOnVan({ ...long, movement: 'unknown' }, T('2026-09-12T20:00:00Z')), false);
+  assert.equal(boxesOnVan({ ...long, movement: 'departed' }, T('2026-09-12T20:00:00Z')), true);
+  // The late job cuts the hold (fix 6) is pinned in 10b2 (before2 and both2).
+
+  // (5) No garage: a crew has departed only when it is over 800 m from BOTH its
+  // own clock-in and the market's start point.
+  const HUB = { lat: 36.10, lng: -115.20 }, HOME = { lat: 36.145, lng: -115.20 };
+  assert.equal(WX.movedOffBothPoints(HUB, HOME, HUB), false);
+  assert.equal(WX.movedOffBothPoints(HOME, HOME, HUB), false);
+  assert.equal(WX.movedOffBothPoints({ lat: 36.20, lng: -115.20 }, HOME, HUB), true);
+  assert.equal(WX.movedOffBothPoints({ lat: 36.1, lng: -115.2 + 0.005 }, HOME, HUB), false);
+  assert.equal(WX.movedOffBothPoints({ lat: 36.20, lng: -115.20 }, null, HUB), true);
+  assert.equal(WX.movedOffBothPoints(HUB, null, HUB), false);
+  assert.equal(WX.movedOffBothPoints({ lat: 36.20, lng: -115.20 }, null, null), false);
+  assert.equal(WX.movedOffBothPoints(null, HOME, HUB), false);
+  const vegasBase = { marketHasGarage: false, origin: HUB, dest: { lat: 36.1265, lng: -115.1655 }, clockInPoint: HOME, nowMs: now, pickupSeenAt: null, pickupSource: null, recentPoints: [], hasOpenShift: true };
+  assert.equal(movementState({ ...vegasBase, newestPoint: fresh(HUB) }), 'at_origin');
+  assert.equal(movementState({ ...vegasBase, newestPoint: fresh(HOME) }), 'at_origin');
+  assert.equal(movementState({ ...vegasBase, newestPoint: fresh({ lat: 36.20, lng: -115.20 }) }), 'departed');
+  // The two-point rule is the one place the crew's start point and the market origin both count.
+  assert.equal(movementState({ ...vegasBase, clockInPoint: HUB, newestPoint: fresh({ lat: 36.20, lng: -115.20 }) }), 'departed');
+
+  // (3b) Progress: a short errand is not the van heading for the job.
+  assert.equal(WX.DEPARTURE_PROGRESS_M, 5000);
+  const errand = { lat: GARAGE.lat + 0.018, lng: GARAGE.lng };            // about 2 km
+  const real = { lat: GARAGE.lat + 0.06, lng: GARAGE.lng + 0.06 };        // about 8 km
+  assert.equal(WX.tripProgress(errand, [GARAGE], PRIDWIN), false);
+  assert.equal(WX.tripProgress(real, [GARAGE], PRIDWIN), true);
+  assert.equal(WX.tripProgress({ lat: 41.0, lng: -72.4 }, [GARAGE], PRIDWIN), true);
+  assert.equal(WX.tripProgress(real, [GARAGE, real], PRIDWIN), false);
+  assert.equal(WX.tripProgress(real, [], PRIDWIN), false);
+  assert.equal(WX.tripProgress(null, [GARAGE], PRIDWIN), false);
+  pass('twelfth review: one clock for the alarm and every printed due/needed (the card, running late, ARRIVAL MISSED); a late job shows beside a cushioned reached job; the departure stamp expires with its window; a crew is departed only when over 800 m from both its clock-in and the market start; a trip needs 5 km of progress');
 }
 
 console.log(`\nPASS: ${passed} departure plan checks. No network, no database.`);

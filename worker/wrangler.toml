@@ -190,3 +190,15 @@ crons = [
 #   `wrangler secret put DEAL_FACTS`, value on; `wrangler secret delete
 #   DEAL_FACTS` is the kill switch (rows already made stay in the app until
 #   Sidd undoes them).
+# CREW DROP-OFF NOTES POINTER (2026-12-07, field flow phase A, A4 review
+# fix). The crew's 6 PM day-before push can end with ' · Drop-off notes in
+# the app' when a confirmed same-day request carries notes that are not
+# blank. The notes' text is never read or printed; only yes or no. Keep it
+# off until the HC Field build that SHOWS the notes (plan F1, build 45) is
+# on the crew's phones and migration 075 is live, or the crew are sent to a
+# screen with nothing on it. One setting, a secret, default off, never in
+# this file:
+# CREW_NOTES_POINTER - 'on' adds the pointer; unset (or any other value)
+#   leaves it out. The 'Ask for <first name>' part does not depend on it.
+#   `wrangler secret put CREW_NOTES_POINTER`, value on; `wrangler secret
+#   delete CREW_NOTES_POINTER` turns it off again (nothing else changes).

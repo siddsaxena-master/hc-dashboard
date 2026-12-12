@@ -256,24 +256,35 @@ test('requested, conflict, email-sourced, and cancelled rows are never announced
 });
 
 // ── 3) location ────────────────────────────────────────────────────
-test('a location is appended after the window; the venue column itself is not used', async () => {
+// FLIPPED 2026-12-07 (field flow phase A, privacy): the on-site location
+// can hold a gate code or a phone number, and a banner shows on a lock
+// screen. The banner now carries client, day and window only. The gate
+// code, the street words and the venue mirror must all be ABSENT.
+test('the on-site location (gate code included) is never printed; the venue column itself is not used', async () => {
   const h = harness({ rows: [order({
     venue: 'service entrance on Main St, gate code 1234', // 034 mirrors location into venue
     delivery_request: request({ location: 'service entrance on Main St, gate code 1234', venue_before: 'Acme Beach Club, Southampton' }),
   })] });
   await runScan(h);
   const q = h.queuePosts()[0].body;
-  assert.equal(q.payload.aps.alert.body,
-    'Acme Beach Club · Sep 11 · 2:00 PM · service entrance on Main St, gate code 1234');
+  assert.equal(q.payload.aps.alert.body, 'Acme Beach Club · Sep 11 · 2:00 PM');
+  for (const text of [q.payload.aps.alert.body, q.payload.aps.alert.title]) {
+    assert.ok(!text.includes('1234'), 'gate code must be absent: ' + text);
+    assert.ok(!/gate|service entrance|Main St/i.test(text), 'location words must be absent: ' + text);
+  }
+  const msg = deliveryConfirmationMessage(order({
+    delivery_request: request({ location: 'service entrance on Main St, gate code 1234' }),
+  }));
+  assert.ok(!msg.telegramText.includes('1234') && !/gate/i.test(msg.telegramText), msg.telegramText);
   // venue_before travels back into the stamp untouched (whole object + notified_at).
   assert.equal(h.stamps()[0].body.delivery_request.venue_before, 'Acme Beach Club, Southampton');
 });
 
-test('a blank location is left out, and stray spaces are trimmed', () => {
+test('a location never shows, blank or not, and stray spaces are trimmed', () => {
   assert.equal(deliveryConfirmationMessage(order({ delivery_request: request({ location: '   ' }) })).body,
     'Acme Beach Club · Sep 11 · 2:00 PM');
   assert.equal(deliveryConfirmationMessage(order({ delivery_request: request({ window: '  10am - 12pm ', location: ' side gate ' }) })).body,
-    'Acme Beach Club · Sep 11 · 10am - 12pm · side gate');
+    'Acme Beach Club · Sep 11 · 10am - 12pm');
 });
 
 // ── 4) failures never throw ────────────────────────────────────────

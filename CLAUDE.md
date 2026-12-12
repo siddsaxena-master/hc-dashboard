@@ -680,6 +680,818 @@ came on Sundays.
   (payroll goes back to Sundays; rolling back past another deploy also
   removes that deploy; 0a0aee3f is above the 657f45c0 floor).
 
+## Crew delivery flow, phase A (built 2026-12-07, LOCAL ONLY)
+
+Branch `feat/field-flow-phase-a`, cut from 69e1922 (the code of live
+7cb17234; NEVER main). Plan: workspace
+handoff-2026-12-07/field-delivery-flow/DELIVERY-DETAILS-AUTOFILL-PLAN.md,
+slices A1 to A4 (release R1 ships them together). Server only, no app build,
+no migration. Sidd's rule: no banner, push, lock-screen card or Telegram text
+ever shows a phone number, a gate code, drop-off note text or the on-site
+location.
+
+- A1 privacy. The 'Delivery time confirmed' banner prints client, day and
+  window only; `delivery_request.location` is gone from it (and from its
+  unused telegramText). Migration 038 copies the location into
+  orders.venue while it is set, so every banner that prints a destination
+  goes through `bannerPlace(order, text)`: when the text equals the
+  location (spaces collapsed, case ignored) it prints `venue_before`, else
+  'the venue'. Tags go through `tagPlace` (venue_before, else nothing) and
+  `venueTag` now takes the first SAFE word (safeTagWord: no digit, no @, no
+  $), so a street number or a code is never a tag. Routing is unchanged:
+  departureDestination still hands the location text to the router. The
+  day-before scan and the card reader now read delivery_request so the
+  swap can happen there too. Review fixes (2026-12-07, same branch): without
+  the order (a failed card read) the card tag carries NO place, since the
+  stored destination could be the mirror. A plan whose destination came
+  from the venue (dest_source 'venue') prints from the order's CURRENT
+  venue (`planPlace`), never the stored plan text, which can still be the
+  old location for one tick after an edit; the card read selects
+  dest_source. The window is free text too, so every banner prints it
+  through `bannerWindow`: only when every number is a clock ('2', '10:30',
+  '1030am'), at most 4 numbers and 8 digits, and no '@', '$', '#' or access
+  word (gate, code, door, call, phone, suite and the like); otherwise
+  'in HC Field' (the confirmation, the alerts, cannot_plan, the alt line,
+  the day-before lines and pending proposals, the proposal banner). The
+  three automatic Telegram texts that print orders.venue (the 8am digest,
+  the debrief prompt, the shift summary) and the reply scan's
+  reconfirmation tag now read delivery_request and go through tagPlace.
+  Access details anywhere in a destination (second review fix, from the
+  HC App H1 review; rebuilt in the fourth review, 2026-12-07): the
+  delivery notes are free text and become the banner destination when the
+  invoice address is incomplete, so `placeHasAccessDetails` makes
+  `bannerPlace` print the clean venue_before, else the clean venue, else
+  'the venue'. Every check first folds look-alikes (`foldLookalikes`:
+  NFKC, so fullwidth digits become digits, and every dash form becomes
+  '-'). Access details are: an '@'; a word never found in an address
+  (code, passcode, password, keypad, combo, combination, lockbox, keybox,
+  keysafe, buzz, buzzer, intercom, alarm, call, text, cell, phone, mobile,
+  tel); a code word glued or compound (gatecode, keycode, code4417,
+  Callbox, key box, key safe); gate, pin, door, entry, entrance, access,
+  key, lock, lock box, callbox or opener with a 2+ digit number after it;
+  '#' with 3+ digits; 7+ digits in one run, or 10+ split by slashes, with
+  a ZIP+4, a Queens house number and street ordinals left out. Then the
+  ALLOW LIST (fourth review, because every round of word rules missed a
+  new phrasing): any number of 3 or more digits hides the place unless it
+  sits in an address position: a house number before a street word
+  (within 3 words: '290 Old Montauk Hwy', '525 W 24th St'), a number
+  starting a comma part and followed by a word ('Studio 525, ...', 'The
+  1896'), a state plus ZIP, a labeled number (Suite, Unit, Apt, Floor,
+  Pier, Route, Exit, Studio, Building, Hall, Terminal, PO Box, I-495,
+  NY-27) or a street ordinal. Three or more single digits spaced apart
+  ('4 4 1 7') also hide. So a room or booth number, a date and a venue
+  whose name ends in a number ('Tribeca 360') print the fallback on
+  purpose (the safe direction). Known limits: a bare code at the start of
+  a comma part followed by a word ('4417 at the gate') and a spelled-out
+  code still print. `bannerWindow` folds the same way, runs the same word
+  and code checks (textHasAccessWords) and allows up to 12 digits of
+  clocks. The four Telegram place lines use `telegramPlace` (nothing when
+  the place carries access details), and the 8am digest's notes fallback
+  is skipped the same way. Customer names (fourth review, pre-existing):
+  a phone, code or email typed into client_name never prints in the
+  digest, the reconfirmation tags, the debrief, the shift summary, the
+  delivery confirmation, the day-before lines and the unread-email line.
+  The lock screen tag skips street words, compass letters and 'The'
+  (`placeTagWord`: no more 'Doe / St').
+  Fifth review (2026-12-07): a house number counts only when no filler
+  word (the, then, and, at, to, up, through, use, enter and the like)
+  sits between it and the street word, and never right after an entry
+  verb (enter, punch, dial, press, type, key, input, ring, use, code), so
+  '4417 then the side street' and 'Punch 4417 drive up path' hide. A
+  labelled number leaves the word 'lbl' behind, so 'Route 27, 199 Main St'
+  still reads 199 as a house number. A written-out state ('New York
+  11968', 'N.Y. 11968') counts as state plus ZIP. `bannerName` keeps a
+  name's safe words in order ('Maria Lopez (cell 631-555-0144)' prints
+  'Maria Lopez', 'Smith Wedding 2026' prints 'Smith Wedding'), drops
+  every word with a digit, '@' or '$' and every access word (glued ones
+  too, 'gatecode'), and falls back to the surname only when what is left
+  still trips the check ('Key Box' over two words); the surname is never
+  an access word ('Unnamed' instead). Accepted limits, the safe
+  direction: a '#' suite after a street word ('200 Park Ave #1700') and a
+  town plus ZIP with no state ('Southampton 11968') print the fallback,
+  since 'Dune Rd #4417' could be a gate code.
+  Sixth review (2026-12-07): more entry phrasings ('punch in', 'key
+  in', 'hit', 'push', 'tap', 'opens with', 'w/', 'Enter - 4417',
+  'Enter...4417') stop a number from reading as a house number. A street
+  word that is also a verb (drive, walk, way, path, place, loop, row,
+  court, circle, square, plaza, trail, lane, terrace, pike, alley) counts
+  only after a name word or before another street word ('12 Ocean Dr',
+  '209 Court St'), never right after the number ('4417 drive up to the
+  house'). A number that starts a comma part is a house number only when
+  one to four name words follow it up to the part's end (no sentence
+  word, verb-like street word or spot word such as gate, door, side or
+  back; 'via' stays a name word for '200 Via Mizner'). That closed
+  'Seaside Club, 4417 drive up to the barn', '4417 back gate' and '4417
+  at the gate', which printed before (the old allowance took any number
+  at a part's start followed by a word; the planted bug run found it).
+  Short numbers side by side ('44 17', '4 4 17', '41 7') hide as one
+  number. The window hides a code typed digit by digit or in pairs
+  ('4-4-1-7', '21 12'; 'Dec 12 2 pm' still prints). A contact name never
+  starts with a label word (Ph, Mob, Ext, X, Dial, Enter, Punch, Box,
+  Wifi, Fax, or anything the place check flags, such as 'Gatecode'). The
+  lock screen tag skips filler words ('1221 Avenue of the Americas' tags
+  'Americas'). Hidden by mistake before and printing again: 'T-Mobile
+  Arena' (a hyphen-joined word is part of a name) and '7-Eleven' (a name
+  with no access details prints its last word as typed). Accepted, the
+  safe direction: a venue named with an access word ('Last Call', 'Tel
+  Aviv') prints the fallback. Accepted, the other direction: a code at a
+  part's start followed only by name words ('Seaside Club, 4417 Dune')
+  still prints.
+  Seventh review (2026-12-07): 'the NNNN' counts as a venue name only
+  when it is the whole part ('The 1896, 592 Johnson Ave'), so 'The 4417
+  at the side door' hides. A spot word (back, side, front, rear, gate,
+  door, garage, dock, loading) right before a verb-like street word is
+  not a name word ('4417 back way in', '4417 side drive up to the
+  house'). An entry verb (with 'in', '-in' or glue such as '*', '=', '>'
+  or '~') right before a number of 3 or more digits always hides, in
+  capitals too ('PUNCH IN 44170' had read as an Indiana ZIP). Digits
+  split by commas or dots ('4, 4, 1, 7', 'Pin 4,4,1,7', '44, 17') hide,
+  in the window too. More phone labels are never a contact name (Txt,
+  SMS, WhatsApp, Cellphone, Landline, Direct, Main and the like; Reach
+  and Ring are lead-in words; a '#' is stripped). Hidden by mistake in
+  the sixth round and printing again: a street name of up to five words,
+  joined by 'of' or 'of the', that ends its part in a street word that
+  is not also a verb ('400 Head of Pond Rd', '135 Two Holes of Water
+  Rd', '1000 Martin Luther King Jr Blvd'), a curly apostrophe (folded to
+  a plain one, 'Captain's Neck Ln'), '&', '+', 'and' or 'of' between
+  part words ('620 Loft & Garden'), and a day of the month before a time
+  range in the window ('Dec 12 2-4pm', 'Sat 12/12 2-4pm', 'Jan 9
+  12-2pm'; 'Sat 21 12' still hides). Known limit: a code followed by a
+  name word and then a verb-like street word ('4417 main drive to the
+  barn') still prints.
+  Eighth review (2026-12-08): the spot word rule applies only to the
+  word right after the number. A later name word may be a spot word when
+  its verb-like street word ends the part, since that is a street name
+  ('Oheka Castle, 135 West Gate Drive, Huntington', '150 Stone Gate
+  Lane', '120 Harbor Side Drive' print again); '4417 north side drive up
+  to the house' still hides. 'of' never joins name words right after a
+  spot word, 'left' or 'right' ('4417 opens rear of Dune Rd'), and open,
+  opens, unlock and unlocks are sentence words. The window prints a
+  one-digit day before a one-digit range ('Saturday, December 5, 1-3
+  PM'), a day before 'noon' or before 'or' and an hour ('Dec 11, 12
+  noon', 'Dec 12, 2 or 3pm'), the minutes of one clock beside the next
+  hour ('9.30, 10.30', '2:30, 3') and a short list of hours ending in am
+  or pm ('2, 3 or 4 pm'); '44, 17', '12.44, 17' and 'Mon 4/4 1-7' still
+  hide. A contact name is never a messaging app or label word (FaceTime,
+  Signal, Email, Work, Home, Alt, Emergency, Primary, Backup and the
+  like), a doorbell ('Ring the bell') or a single letter ('C: 631...');
+  joining words after a lead-in word are skipped and a slash splits
+  words ('Call or text Maria', 'Call/text Maria' and 'Reach out to Ana'
+  name Maria and Ana). Accepted, the safe direction: an initial before a
+  surname ('J. Smith') names nobody.
+  Ninth review (2026-12-09): directions verbs and who-goes words after
+  a number are sentence words (take, go, follow, try, come, bring, get,
+  deliver, pull, out, vendor, staff, crew; not 'head', for '400 Head of
+  Pond Rd'), so 'Pool house, 4417 take side path' and '4417 out back
+  way' hide again (round 8's later spot word rule had let them print).
+  open, opens, unlock and unlocks before a code are entry verbs ('Pool
+  house unlock 4417 Dune Rd'; 'Open 24/7' prints the fallback, since
+  '24/7' reads as one 3-digit number), and a position
+  word (end, top, bottom, corner) never takes 'of' after it and is a spot
+  word at a part's start ('4417 end of Dune Rd'). A window's list of
+  hours prints only when every hour is 1 to 12 ('4, 4 or 17 pm' and '0, 4
+  or 7 pm' hide). More labels and pronouns name nobody (Line, Personal,
+  Daytime, Evening, Weekend, Extension, Unit, Apt, Suite, Owner, me, her,
+  them, TBC and the like; 'Day' too), and a joining word counts only after
+  a lead-in word: a contact that starts with one ('To be confirmed', 'In
+  charge: Jen', 'Or Cohen') names nobody, while '&', '/' or '-' alone are
+  skipped as punctuation ('- Maria Lopez' names Maria).
+  Tenth review (2026-12-09): a word that names the code right after it
+  at the start of a part hides the place (pin, key, keys, access,
+  opener, padlock, fob, disarm, arm, deadbolt, smartlock, latch, code,
+  combo, passcode, password: 'Back barn, 4417 pin', 'Seaside Club, 4417
+  key pad', '12 Dune Rd, Southampton, NY 11968, 4417 access'). These
+  printed in the cannot-plan push, LEAVE NOW, ARRIVAL MISSED, the
+  day-before line, the 8am digest and the Time change? email quote
+  whenever the notes stood in for an unread invoice address. '12 Pin Oak
+  Ln' and '6 Key West Ln' still print (read as a street number first).
+  Time-of-day and self words name nobody (Morning, Afternoon, Weeknight,
+  Evenings, Nights, Days, Weekends, Weekdays, Mine, Myself, Self, You,
+  Pending, Same, pw, pwd, Pass).
+  Eleventh review (2026-12-09): the code words also hide in the plural
+  and glued ('4417 padlocks', '4417 latches', '4417 pinpad', '4417
+  keyfob', '4417 keycard', '4417 combolock'), and security, star, pound,
+  hash and alarm join them. A keypad label right before the code hides
+  it ('key pad 4417 Dune Rd', 'Pin pad 4417', 'fob 4417', 'padlock
+  4417'). A US address ends at its ZIP, so a part that starts with a 3+
+  digit number right after a state plus ZIP hides the place ('..., NY
+  11968, 4417 Main'). Invisible format characters (zero-width space and
+  joiners, word joiner, soft hyphen, BOM) are dropped before every check,
+  so a code typed with one between its digits reads as 4417, in the
+  window too. More labels name nobody (AM, PM, a.m., p.m., Morn, Nite,
+  Wknd, Before, After, Until, Till, Texts, Calls, Msg, VM, Voicemail),
+  and 'only' is a joining word after a lead-in ('Call only Jen' names
+  Jen, 'Only Jen' nobody). Eve, Pam, Amy and Tillie still print. Accepted,
+  the safe side (as before): a venue named with a code word ('Lockbox
+  Cafe') prints the fallback.
+  Not covered, on purpose: the owner's own Claudia chat answers (he asks,
+  the model reads the order list) and the customer's reconfirmation email
+  (Sidd kept its Drop off line).
+- A2 card and late words. En route the card headline reads
+  'ETA 1:48 | due 2:00' (no AM or PM, both clocks side by side) and, once
+  the due time passes while still driving, 'Late 6m' (lateMinutes counted
+  from the due time; build 44 prints the headline first and colors Late
+  red, so no app build). 'due' is the ALARM time (`alarmArriveMs`): the
+  earlier of arrive_at and a pending 042 coordinator time (alt_arrive_at),
+  the same rule the scan's alarm uses, so the card reader now selects
+  alt_arrive_at. The running-late push body reads
+  'ETA 2:12 PM, due 2:00 PM. Call Maria from HC Field.' The first name comes
+  from `confirmedContactFirstName`, which rides on
+  `confirmedSameDayRequest`, a port of the phone's crew gate
+  (hc-field-dropoff/lib/order-delivery-details.js confirmedDeliveryWindow):
+  owner or email source, status confirmed, a valid checked_at, a window,
+  the request date equal to the order's day (delivery_at_utc, else
+  event_start_at), and a checked QuickBooks invoice that agrees on date and
+  window. Only the first word, digit-filtered by safeTagWord; a title or
+  lead word (Dr, Mrs, Chef, Ask for, the) is skipped and a role (front desk,
+  security, manager, TBD, and two-word roles such as Event manager,
+  Catering Manager, Wedding planner or Banquet captain, fourth review) is
+  no name at all; otherwise
+  'Call the venue from HC Field.' Never a phone number. The worker's order
+  reads do not carry external_invoice_id, so it is stricter than the phone
+  there, never looser.
+- A3 the card follows the next unfinished job. Before, the card took the
+  first planned-or-arrived row by leave-by, so on a two-stop day it stuck
+  on job 1's "On site" all day. Now `nextCardPlan` picks a just-arrived row
+  only for 30 minutes (CARD_ARRIVED_HOLD_MS) after its arrival stamp, else
+  the next planned row by leave-by. The scan stamps `alerts.arrived_at`
+  (existing alerts jsonb, no schema change) once, on the tick the state
+  flips to arrived, guarded on the key still being null, and again on a
+  later tick while the crew's GPS is still at the stop if that write
+  failed; a new time and an undecided coordinator time both keep the stamp.
+  The hold ends early once a planned job still due after the arrival
+  must be on the road within 15 minutes (CARD_NEXT_LEAVE_MARGIN_MS), so
+  a tight second stop counts down, or shows Late, instead of saying On
+  site. For a job whose boxes are still at the garage that is its
+  leave-by (measured from the garage). For a job whose boxes are already
+  on the van (movement 'departed', the usual multi-stop day) the garage
+  leave-by passed before the crew reached stop 1, so it is its own ETA
+  plus 15 minutes reaching its due time (the alarm's time), or with no
+  ETA the due time itself 15 minutes away (third review). 'Still due' reads the job's arrival times (the later of arrive_at
+  and a pending alt_arrive_at), not its leave-by: a job 2 whose leave-by
+  passed while the crew drove to job 1 is late, not stale. Only a job
+  whose every arrival time was already behind the crew when they arrived
+  is stale and never cuts the hold. Arrived rows are frozen:
+  movement stays 'arrived', no ETA, no en_route_shift_id, no route refresh
+  (as before), and the card reader forces On site for them, so it never
+  shows an ETA back to job 1. The card read now selects alerts and reads up
+  to 20 rows. A row that arrived before this release has no stamp and is
+  simply never shown again. Two vans in one market still share one card
+  (the card is cached per market), a known limit.
+  Fourth and fifth reviews (2026-12-07): `boxesOnVan` says the boxes are
+  on the van when movement is 'departed', or the GPS SAW them leave today
+  (alerts.left_garage_at) and has since gone quiet ('unknown', or
+  'nobody' after a clock-out). A garage visit alone (pickup_seen_at,
+  usually stamped at the clock-in AT the garage) is NOT enough: a phone
+  sitting still at the garage reads 'unknown' too, so the fourth review's
+  pickup rule silenced the whole late ladder in exactly the Pridwin case.
+  The scan stamps alerts.left_garage_at once (existing alerts jsonb, no
+  schema change), on the first tick movement is 'departed' on the job's
+  own day, guarded on the key still being null; a new time on the same
+  day and an undecided coordinator time keep it, a new day drops it. The
+  card reads boxesOnVan as en route ('En route', then 'Late 6m'), the
+  hold rule uses the job's own ETA for it, and the card read selects
+  alerts (not pickup_seen_at). The scan's alert ladder treats the same
+  case as departed, so a quiet iPhone parked at a stop never gets
+  'Nobody has left the garage', and ARRIVAL MISSED then says 'The boxes
+  left the NJ garage by 10:45 AM ...' ('by': the stamp is the first
+  5-minute tick that saw it). The pickup stamp is written only on the
+  job's own day (a prep-day garage visit the day before stamps nothing
+  on tomorrow's job, an older bug), and a GPS pickup from another day is
+  ignored and replaced by today's (compare-and-set on the old value; a
+  crew tap is never overwritten). A planned job due BEFORE a job the
+  crew already reached (done or skipped with no arrival seen, for
+  example outside the 300 m circle at a big site) is passed: a reached
+  job counts by its alarm time (alarmArriveMs), so a pending time on it
+  never hides the real next stop. A passed job never cuts a hold and is
+  never picked again. Known limit: a job done out of due order can drop
+  off the card.
+  Sixth review (2026-12-07): the departure stamp counts only while it
+  is true. alerts.left_garage_shift records which shift carried the
+  boxes. Only GPS points from the job's own day are evidence (a prep
+  shift left open overnight still carries last evening's garage visit
+  after midnight). A shift stamps it only when it reads 'departed' today
+  and its OWN trail today shows the garage, or the crew tapped Left the
+  garage today (with no garage: a shift clocked in today). Every tick the
+  scan CLEARS it when that shift's newest point is within 400 m of the
+  garage and newer than the stamp (a lunch run, a return for the next
+  load; fresh or not, since a phone that came back and went still sends
+  nothing more), when it is from another day, or when no pickup is held
+  (the owner's Undo with nothing to re-stamp it). A clear whose write
+  fails still counts for that tick (the safe side). The sixth review
+  also let `boxesOnVan` count 'at_origin' beside a kept stamp (read as
+  another crew at the garage); the seventh review took that back
+  (below). The card ignores a stamp from another day until the
+  scan clears it. 'Moving, no pickup' counts only on the job's own day
+  and only for a shift clocked in that day: the fifth review's plan-day
+  pickup rule had made it fire for tomorrow's job whenever a crew was six
+  hours away from the garage today, and at night for a shift left open
+  overnight (the live version stamped every upcoming job at any garage
+  visit, so it never fired early there). ARRIVAL MISSED says the time the
+  alarm used (an older bug: it printed the time on file when an earlier
+  coordinator time was pending).
+  Seventh review (2026-12-07): only a quiet phone counts. `boxesOnVan`
+  is true for 'departed', or for a kept stamp beside 'unknown', never
+  'nobody' or 'at_origin'. The scan also clears the stamp when the shift
+  that carried the boxes is no longer on shift (clocked out at the venue
+  or on the road: a later job's boxes may still be at the garage), when
+  the stamp names no shift, and when ANY other crew on shift was last
+  seen near the garage, fresh or not (the shift that drove off may be a
+  helper on a lunch run or an errand while the driver is still loading,
+  and a still phone sends no points). Each of those gets the full garage
+  ladder, as on the live version: a nag too many, never a silent late
+  job. A shift whose GPS read fails this tick keeps the stamp, but the
+  stamp silences nothing for that tick. ARRIVAL MISSED takes its GPS
+  time from the stamp's shift (a prep worker's fresh point is not the
+  van's).
+  The stamp is not written while any crew is near the garage (the
+  next tick would only clear it again).
+  Eighth review (2026-12-08): one departure vouches for ONE job. Every
+  garage visit holds a pickup on every job of the day, so a van leaving
+  with job 1's boxes silenced job 2's whole garage ladder while job 2's
+  boxes sat at the garage. The stamp is now written, and kept, only on
+  the planned job in that market and day that is due first (by its alarm
+  time, ties by order id), among the jobs this tick plans: a stale row of
+  a cancelled or moved job blocks nothing, and a plan made this tick
+  counts. A later job is stamped once the earlier ones arrive and the van
+  moves on. A failed read of the plans stops the tick (before, every row
+  looked new: an arrived job was planned again and every stamp was
+  cleared). A failed shifts read reads as nobody on shift (the full
+  ladder, as on the live version) but neither clears nor writes the
+  stamp, and the stamp silences nothing that tick. Where a shift is comes
+  from its newest GPS point ever: the six hour trail's newest, else one
+  more read with no time bound (once per shift per tick); the clock-in
+  spot counts only for a shift that never sent a point, and a failed
+  one-point read counts as an unread shift. So a crew who clocked in at
+  the garage and then sat still at a stop for six hours is no longer read
+  as standing at the garage. ARRIVAL MISSED reads the stamp for its words
+  even on an unread tick (that rule only picks the ladder stage), and its
+  GPS time is a real point of the van's shift, never its clock-in time.
+  Ninth review (2026-12-09): and the van must really move on. Once an
+  earlier job of the day has arrived, a shift vouches for the next job
+  only with a GPS point of its own that is newer than the latest arrival
+  stamp and more than 800 m from every arrived stop of that market and
+  day (an arrived row with no stamp counts by its place). Before, a crew
+  parked at job 1 read 'departed' for job 2 (pickup held, away from the
+  garage), job 2 was stamped there, and once the parked phone went quiet
+  job 2's whole garage ladder (LEAVE NOW, Late 10 to 180) was silent while
+  its boxes sat at the garage. A stamp whose shift is still at, or back
+  at, a reached stop is cleared. An arrival stamped this tick counts for
+  the later jobs in the same tick (kept in memory even when its write
+  fails), so a second phone in the van that went quiet just before the
+  arrival vouches for nothing. ARRIVAL MISSED on a tick whose open shifts
+  read fails takes its words from the kept stamp (it said 'nobody has
+  left the NJ garage').
+  Ninth review follow-up (2026-12-09, the departure lens and its
+  skeptic): one TRIP vouches for one job, for good. The stamp also
+  records the trip (alerts.left_garage_dep = shift|gps|<the shift's
+  newest point within 600 m of the garage>, or shift|claim|<pickup
+  time> after a crew tap, or shift|clockin|<clock-in> where there is no
+  garage). A trip already on another job of that market and day (a live
+  stamp, a cleared one, or one on a job that arrived) never stamps
+  another job; the same trip is the same shift with a time at most 15
+  minutes newer, or another shift within 15 minutes
+  (DEPARTURE_SAME_TRIP_MS: two phones in one van leave together; before
+  this a helper's phone vouched for job 2 on the very tick the driver's
+  vouched for job 1). A clear, a new time and a coordinator time keep
+  the trip on the row. So a van parked at stop 1, or driving on from it,
+  never vouches for job 2 with the trip that carried job 1, and a time
+  change while the van is out only clears the stamp; only a new garage
+  visit and departure stamps job 2. The job a trip vouches for is the
+  one that must LEAVE first (leave-by, then due time, then order id),
+  not the one due first: a ferry job due later can leave earlier, and on
+  a two-van day each van's job is the one whose boxes it took. A job
+  already stamped by another shift is skipped. A tick that read no shift
+  for the job (a failed shifts read, or a failed GPS read of a shift)
+  keeps the saved movement and ETA instead of writing 'nobody' (the card
+  had flipped to a garage Late count for one tick). When the stamp alone
+  speaks for the boxes, ARRIVAL MISSED prints the stamp's own shift's GPS
+  time or 'no GPS', never a helper's. A clock-in origin reads without
+  'the' ('Nobody has left where Lian clocked in.').
+  Tenth review (2026-12-09): a GPS-only departure vouches for a job only
+  when it is the day's last open job. Three reviewer days still silenced
+  a late job while its boxes sat at the garage: two phones in one van
+  whose garage points were more than 15 minutes apart (two trips), a van
+  leaving early with a later job's boxes (put on the earlier job), and a
+  trip the GPS never wrote on job 1 (its phone quiet on the way out) that
+  looked new once job 1 arrived. So a GPS trip (or a clock-in trip with
+  no garage) stamps a job only when (1) no other job of that market and
+  day is still open (anything not arrived or closed is open, a job that
+  cannot be planned or has no plan row included) and (2) the trip's own
+  garage visit is newer than the arrival time of every job of the day
+  already done (a done job with no arrival time blocks it). A stamp that
+  fails the same test is cleared (its trip id stays). The crew's own
+  'Left the garage' tap on THAT job today is no guess and is not limited
+  by this rule (the older rules still apply: one trip one job, ranked by
+  leave-by, the van moved on from a reached stop).
+  Eleventh review (2026-12-09): (1) the jobs already done today are read
+  from the plans too, not only from this tick's orders. A job the owner
+  marks Fulfilled or Completed in HC App after it arrived leaves the
+  orders read but keeps its plan row; since the tenth review the trip
+  that carried it then counted as fresh and stamped the next job while
+  the van sat at the stop, so job 2's ladder went silent once the phone
+  went quiet. The reached stops of the moved-on rule count such a job
+  too. (2) An arrived or closed state is kept only on its own plan day
+  and only with an arrival on that day (also on the live version): a job
+  whose date moved after it arrived plans fresh on its new day instead
+  of reading arrived all day with no LEAVE NOW, no late ladder and no
+  ARRIVAL MISSED. Its arrival stamp then moves to alerts.arrived_prev_at
+  (kept through a new time and a coordinator time), read only by the trip
+  rule, so the van that carried that job's boxes today still cannot
+  vouch for another job of the old day. A crew at today's stop never
+  flips tomorrow's job at the same venue to arrived. (3) With no garage
+  (Las Vegas) each crew is measured from ITS OWN clock-in spot, in
+  movementState and in the stamp rule. The market's origin is the first
+  crew's clock-in, so a second crew who clocked in at home 5 km away read
+  'departed' all day without moving: the next job's ladder went quiet,
+  its stamp kept it silent, and ARRIVAL MISSED said the boxes left. The
+  route still starts at the market's origin.
+  Twelfth review (2026-12-12), after merging the live worker dfc63a5 (the
+  app time is the crew time, the customer's own time keeps its hour):
+  (1) One clock. `alarmArriveMs` mixed two clocks: a pending coordinator
+  time (a crew time) was compared bare with the time on file (the
+  customer's). It is now the scan's own `arriveMs`: the earlier of the
+  time on file and the coordinator time plus `planBufferSeconds` (3600
+  when the column is missing), and null when there is no time on file
+  (the scan plans nothing then). The card reader selects `buffer_seconds`,
+  drive_seconds and has_ferry. The card's due, running late, ARRIVAL
+  MISSED, `nextCardPlan` and the heading rank all read it. Tests:
+  test-departure-plan.mjs 16 (card, running late, ARRIVAL MISSED
+  on a cushioned job with a pending time), 10b2 (the alt rows now carry
+  crew times), test-departure-scan.mjs 5b, 5e and 13c (the select pins
+  buffer_seconds). (2) `nextCardPlan` hid a late owner-set job behind an
+  earlier reached cushioned job: a job now counts as passed only when it
+  is earlier than the reached job on BOTH the customer's and the crew's
+  clock. Test: 16 (one cushioned and one owner job, the late one shows;
+  one earlier on both stays hidden). (3) A short errand plus a quiet phone
+  silenced the ladder. The departure stamp now (a) expires: it counts only
+  while now is within drive_seconds, the ferry allowance and 30 minutes of
+  its time (`departureStampActive`, used by `boxesOnVan`, the scan and the
+  card reader; a row with no drive time counts for nothing), and the scan
+  clears an expired stamp (the trip id stays); (b) needs progress before it
+  is written: the crew's newest point at least 5 km from every spot the
+  boxes could still be, or nearer the venue than the nearest of them
+  (`tripProgress`); (c) is not written before leave-by less 90 minutes
+  (`DEPARTURE_EARLIEST_MS`, an addition beyond the review, so a 7 AM
+  errand cannot make a long-drive stamp). ARRIVAL MISSED prints 'the boxes
+  left ... by' only while the stamp is active, else 'nobody has left'.
+  Tests: 16 (expiry edges, progress), 5k (errand, hours-early phone,
+  expiry, the ARRIVAL MISSED words), 5c to 5h now use stamps inside their
+  window and 8 km trips. (4) A job removed from the orders read (fulfilled
+  or cancelled before an arrival) left its plan row open, so the van's
+  trip vouched for the next job. Chosen fix: an open plan row (any state
+  but arrived or closed) of the same market and day now blocks the GPS
+  stamp even when its order is not in this tick's read (`otherOpenJob`).
+  The cost is the safe side: garage nags run for the day's other job while
+  the phone is quiet, until that stale row is closed or arrives; the crew's
+  own 'Left the garage' tap still stamps. The eighth review's 'a stale row
+  blocks nothing' still holds for the first-due ranking (`headingFor`),
+  not for this blocker. Test: 5k (c) and 5f. (5) Las Vegas, second crew
+  who clocked in elsewhere and drove to the hub read 'departed'. A crew
+  is departed only when over 800 m from BOTH its own clock-in and the
+  market origin (`movedOffBothPoints`, shared by `movementState` and the
+  scan's `movedOffClockIn`). Tests: 16 and 5k (d). (6) `nextCardPlan`
+  `dueAfter`: a planned job already past its due time cuts the 30 minute
+  On site hold (10b2 before2 and both2). (7) `dayInZone` builds one
+  Intl.DateTimeFormat per zone, not one per GPS point (a scan of 8 jobs,
+  4 shifts and 240 points built 7801 formatters and took 3.0 s; now 25 and
+  0.55 s). Test: 5k (e) counts constructions. (8) Venue nouns (loading,
+  dock, valet, parking, garage, hotel, guest and similar) are no contact
+  first name. Test: 14c list. Scratch reproductions of all of these are
+  recorded in the round 13 report.
+  Thirteenth review (2026-12-12): an errand cannot silence the late ladder
+  for a whole drive. A 12 km errand 35 minutes before leave-by, with a phone
+  that went quiet after 6 minutes (nothing since, and no point back at the
+  garage), stamped 'boxes on the van' and, for a 3h05 drive plus a ferry,
+  hid LEAVE NOW and Late 10 to 180 until 3h45 after leave-by (the first
+  banner came after the due time; ARRIVAL MISSED said 'The boxes left ...
+  by', which was false; the card read En route; the owner's Undo did not
+  clear it). (1) `departureStampActive` now ends at the EARLIER of the old
+  window (stamp plus drive plus ferry plus 30 minutes) and 10 minutes after
+  the LATER of the stamp and the garage leave-by
+  (`DEPARTURE_STAMP_AFTER_LEAVE_BY_MS`). A stamp written before leave-by
+  (van left early) holds to leave-by plus 10 minutes; one written after it
+  (van left late) holds 10 minutes from itself. So the ladder (LEAVE NOW,
+  Late 10, 30, 60) resumes within minutes of leave-by and the first late
+  banner is the next 5 minute tick after the cap. The cost is the safe side:
+  a van really en route whose phone died gets the ordinary Late banners
+  from about 15 minutes after leave-by (the live version's behavior). The
+  row now carries `leave_by_at` into every caller: both stampRow objects in
+  the scan (the ladder and the words), the scan's own expiry check, and the
+  card reader (which already selected it; `nextCardPlan` rows carry it). A
+  row with NO leave_by_at (older callers and tests) keeps the drive window
+  alone; one with an unreadable leave_by_at counts for nothing. A GPS
+  'departed' reading needs no stamp, so a live phone is not affected. (2)
+  ARRIVAL MISSED says 'The boxes left the NJ garage by ...' on a stamp alone
+  only when the stamp's shift sent a GPS point AFTER the stamp (`stampBacked`
+  in the scan). A tick that could not read that shift keeps the stamp's
+  words (nothing to check against); otherwise it reads 'nobody has left'.
+  Tests: test-departure-plan.mjs 16 (the cap's edges, no leave_by_at, a bad
+  leave_by_at, a stamp after leave-by, a short drive, boxesOnVan), scan 5c
+  (the quiet phone at 15:00Z inside the cap, the same row at 15:25Z gets Late
+  30 and the stamp is cleared, ARRIVAL MISSED words on an unread tick, and
+  'nobody has left' for a stamp the phone never backed up), 5k (b) (the new
+  window edge, one minute past it), new 5l (the whole errand day tick by
+  tick: Late 10 at 15:10Z and Late 30 at 15:25Z, nothing before), and 5e to
+  5h and 13d re-timed so their stamps are still live (leave-by near the
+  tick, or a van that left late). All three new checks fail on fd6d195
+  (the round 12 commit).
+  Fifteenth review (2026-12-12), from the round 14 review: ARRIVAL MISSED
+  said 'The boxes left the NJ garage' for a job whose boxes never left, and
+  the same bug kept that job's whole garage ladder silent. Two vans (Ann,
+  Bob) clocked in at the garage; Ann drove off with job 1 and parked at
+  stop 1 with a live phone; Bob sat at the garage with job 2's boxes. A
+  plan row's movement is the strongest reading of ANY crew in the market,
+  and Ann read 'departed' for job 2 too (away from the garage, and every
+  garage visit holds a pickup on every job of the day). So job 2 had no
+  LEAVE NOW and no Late nags, its running late ETA was Ann's, and at the due
+  time ARRIVAL MISSED printed 'The boxes left the NJ garage. ... no arrival
+  has been seen. Call the venue now.' (a Las Vegas crew that clocked in at
+  home and drove to the hub printed 'The boxes left where Lian clocked in').
+  (1) The shift loop no longer picks the movement; it keeps each shift's
+  reading in `shiftFacts` (`state`, `shift`) and the movement is picked
+  after the loop, once the one-job-per-trip helpers (rankOf to tripMayVouch,
+  moved up unchanged above the pick) exist. A shift reading 'departed'
+  counts as departed for THIS job (`carriesThisJob`) when the crew tapped
+  'Left the garage' on this job, or NO other crew was last seen near the
+  garage (fresh or not, the stamp's `otherAtGarage` rule: a lone van may be
+  carrying both loads, so a live phone still keeps job 2's ladder quiet, as
+  before), or this is the job that shift's trip is for (`onItsWayHere`:
+  headingFor, movedOn, trip neither spent on another job nor older than an
+  arrival of the day; a shift with no trip id only while no job of the day
+  has been reached). Otherwise it reads 'at_origin' for this job: the
+  garage ladder runs, no ETA, no en route shift, the card reads the garage.
+  Of two departed shifts the one on its way to the job is the mover (its
+  position makes the ETA). (2) ARRIVAL MISSED says 'The boxes left' only when
+  the boxes are vouched for: a live departure stamp (written under the
+  one-job rule) or a trip that passes tripMayVouch now, or the crew's tap;
+  never in a market with no garage (a crew moving off its clock-in spot
+  says nothing about the boxes). Any other departure says 'A crew left the
+  NJ garage, but nobody has confirmed these boxes were on that van.'
+  (`crewLeft`, `movementVouched`, `stampVouches`); a departure the phone
+  never backed up still says 'nobody has left'. Cost, the safe side: with
+  two crews, one at the garage, a van really en route for the first job
+  gets the garage nags for the SECOND job (a nag too many), and a lone van
+  parked at an earlier stop still keeps the later job quiet while its phone
+  is live (unchanged, tested). Test: scan 5m (a) Late 30 and 'Nobody has
+  left the NJ garage' with the row at_origin and no ETA, (b) ARRIVAL MISSED
+  'nobody has left' and never 'boxes left', (c) the lone van control and
+  its new 'A crew left' words, (d) Bob really driving to the job is
+  stamped and is the mover, (e) a crew tap is taken at its word, (f) the
+  Las Vegas words. It fails on b4e1e98. All 30 files pass on an LF export.
+- A4 day-before crew line. The crew's 6 PM line for a job adds
+  ' · Ask for Maria' and ' · Drop-off notes in the app', both only when
+  `confirmedSameDayRequest` passes (the phone's crew gate, so the pointer
+  never sends the crew to notes the app will not show them). The name is
+  the first word, digit-filtered, with the same title and role rules. The
+  notes' text never leaves `hasDropoffNotes` (pinned byte for byte in
+  test-banner-privacy.mjs), which says yes only for a string that is not
+  blank, so cleared or empty notes never point. The pointer also needs the
+  worker secret CREW_NOTES_POINTER = on (documented in wrangler.toml);
+  leave it unset until HC Field build 45 (plan F1) shows the notes and 075
+  is live, or the crew are sent to an empty screen. The 'Ask for' part does
+  not depend on it. The owner and manager body is unchanged. The
+  day-before order read now also selects event_start_at and
+  invoice_fulfillment for the gate.
+- Known limits (not fixed here): no undo for a mistaken arrival (migration
+  040 has no arrived-to-planned path, so a wrong arrival freezes the row;
+  needs a new numbered migration and an owner control in the app). The
+  phone's own departure alarm title (hc-field-dropoff App.js, about line
+  5546) prints its own text and is a separate HC Field fix. The owner's
+  Time change? banner quotes the coordinator's email line only when
+  placeHasAccessDetails finds nothing in it (else the time alone). A window like '1030-1130am' (no am or pm right after the
+  first number) prints as 'in HC Field'. Two older bugs found in the
+  fifth review, the same on 69e1922, left for their own change: (1) the
+  crew-tap echo decides 'left the garage' versus 'on my way' by comparing
+  pickup_seen_at with ack_at, and 040's tap keeps an earlier pickup time
+  (coalesce), so a Left the garage tap after a GPS pickup is echoed as
+  'tapped On my way', and ARRIVAL MISSED's tap branch prints the pickup
+  time, not the tap time (fix: decide from the pickup_source change and
+  print ack_at). (2) A stop skipped with no arrival seen keeps getting a
+  'Running late' push every 30 minutes for the rest of the shift, with an
+  ETA from wherever the crew are, even after a later stop (the card's
+  passed rule drops it; the scan has no equivalent).
+  Known limits after the seventh review: (1) movement is still the
+  strongest single shift, and a job's pickup counts for every shift, so
+  a second crew away from the garage reads 'departed' for the day's jobs
+  once anyone picked up (pre-existing). (2) A crew tap from another day
+  is kept (pre-existing, fifth review). (3) A clock-out before an
+  arrival is seen, and a prep worker at the garage while the driver is
+  out and quiet, get the garage ladder again (the same nags as the live
+  version, the safe side). (4) A shift clocked in just before midnight
+  whose first point after midnight is already far from the garage gets
+  early garage nags (the safe side). (5) Pre-existing, the same on the
+  live version: the card ignores a crew's 'Left the garage' tap made
+  with location off; two vans leaving in the same 5-minute tick share
+  one stamp holder; and ARRIVAL MISSED can be swallowed as a duplicate
+  after the owner taps Keep on a coordinator time that had already
+  fired it.
+  Known limits after the eighth review: (1) a van carrying two jobs'
+  boxes gets the garage nags for the second job while its phone is quiet
+  (the live version's behavior, the safe side). (2) A planned job the
+  crew skipped with no arrival seen stays the first due for the rest of
+  the day, so later jobs keep the garage ladder while the phone is quiet
+  (the safe side). (3) A plan made for the first time on the same tick
+  the van leaves counts only when its order is read before the later
+  job's; the next tick corrects it. (4) ARRIVAL MISSED for a later job
+  says the boxes left the NJ garage 'by' the time the van left the
+  earlier stop: true, but later than the real time.
+  Known limits after the ninth review: (1) two jobs whose stops are less
+  than 800 m apart get job 2's garage nags while the van drives between
+  them (it arrives within minutes; the safe side). (2) A van carrying
+  two jobs' boxes on one trip gets job 2's garage nags whenever its phone
+  is quiet ('Nobody has left the NJ garage'), as on the live version; in
+  Las Vegas, with no garage, every job after the first does ('Nobody has
+  left where Lian clocked in'). The safe side, a nag too many, never a
+  silent late job. (3) Two vans that leave the garage within 15 minutes
+  of each other read as one trip: the second van's job keeps its garage
+  ladder while its phone is quiet (the safe side). (4) The crew's reset
+  tap (reset_departure, migration 040) may wipe the trip from the row;
+  the next departure then counts as new (as before this review).
+  Known limits after the tenth review: (1) while two or more jobs of a
+  market and day are open, a GPS departure stamps nothing, so every open
+  job gets its garage nags whenever the van's phone is quiet, unless the
+  crew taps 'Left the garage' on that job (the live version's behavior,
+  the safe side). This covers two-van days too. (2) A crew carrying two
+  loads that taps both jobs still gets job 2's nags while job 1 is open
+  (the ranking and one-trip rules hold job 2 back). (3) A van that came
+  back to the garage and left again with its phone quiet on the way out
+  gets the garage ladder until a fresh point is seen (the safe side).
+  (4) A closed job with no arrival time blocks GPS stamps for the rest of
+  the day (the safe side).
+  Known limits after the eleventh review: (1) while a phone reports live
+  from away from the garage after today's pickup, every open job of the
+  day reads 'departed' (movement is the strongest single shift, and a
+  pickup counts for every job), so the garage ladder waits and only
+  running late and missed can fire until the phone goes quiet or the van
+  is back at the garage. A van parked at job 1 with a live phone gets no
+  'Nobody has left the garage' for job 2 (since the fifth review; the
+  stamp, fixed above, is what kept it silent after the phone went
+  quiet). In Las Vegas the same holds for a crew that drove off from its
+  own clock-in spot. (2) A row the live version flipped to arrived for
+  tomorrow's job at a venue the crew visited today (no arrival stamp,
+  plan date already tomorrow) still reads arrived on its day; new rows
+  cannot. (3) Left for its own change (found in this round, the same on
+  the live version): the orders and plans reads are bounded by the New
+  York date, so a Las Vegas job after 9 PM Pacific drops out of the scan.
+  Known limits after the twelfth review: (1) PRE-EXISTING LIVE DEFECT,
+  not fixed here, for a follow-up: the 300 m arrival freeze. The scan flips
+  EVERY planned job at a venue to arrived when any crew member is within
+  300 m of it, and migration 040 has no undo for an arrival. Scenarios:
+  the same-venue New York two-job Javits day (job 1 reached, job 2 at the
+  same hall is frozen as arrived at once, so its LEAVE NOW, late ladder and
+  ARRIVAL MISSED stop); and the Las Vegas staffing-phone-at-venue case (a
+  crew phone already standing at the resort for staffing flips the day's
+  delivery there to arrived before the boxes come). Needs a numbered
+  migration for an arrived-to-planned path plus an owner control, or a
+  per-job arrival rule (the van must carry that job's boxes). (2) A stale
+  open plan row now blocks the GPS stamp until it is closed or arrives
+  (see (4) above), so a cancelled job with an open row costs the day's
+  other jobs garage nags while the phone is quiet. (3) A stamp that
+  expired is cleared, so ARRIVAL MISSED for a van that really did leave
+  hours ago but never reached the stop reads 'nobody has left'. (4) An
+  errand 5 km or more from the garage with a quiet phone still stamps; the
+  window used to run out only after the whole drive (a silent late job,
+  fixed in the thirteenth review below: it now runs out 10 minutes after
+  leave-by).
+- Tests: `node worker/test-banner-privacy.mjs` (new: a source pin that no
+  push builder or Telegram builder, and nothing in the departure block,
+  reads contact_phone, and dropoff_notes only inside the byte-pinned
+  hasDropoffNotes; then hostile synthetic orders (the mirror, a bad window,
+  a stale plan) through every banner, card and push builder: no '@', no
+  phone shape, no 3-digit run from the location, phone, notes or window;
+  bannerWindow case by case; and the 8am digest, debrief and shift summary
+  run through the real crons on a fake network).
+  test-delivery-confirmation.mjs case 3 is FLIPPED: the gate code must be
+  absent. test-departure-plan.mjs 15b pins the mirror case. A2 adds 14c
+  (the contact gate, case by case) and the en route card pins;
+  test-departure-scan.mjs 5b is a scan-level running-late push. A3 adds
+  10b2 (nextCardPlan boundaries) and scan 13c, a two-stop day (flip stamp,
+  On site at T+10, job 2 at T+31, frozen arrived row, stamp kept). A4 adds
+  plan 15c (crew line with and without a contact or notes, every gate
+  case, no digits from the contact or notes) and scan 12b (the real 6 PM
+  push and the order read's columns). Review fixes add: plan 14c titles
+  and roles, 10b2 the early hold end and the stale row, 15c blank notes and
+  the switch; scan 12b the switch off by default, 13 no place without the
+  order and the current venue for a stale plan, 13c the stamp retry (and
+  no late stamp once the crew left). Fifth review: privacy adds the
+  reviewers' leak sentences (filler words, entry verbs, route codes), the
+  clean route, ZIP and NYC addresses and the name cases; plan 10b2 pins
+  boxesOnVan on alerts.left_garage_at and the passed rule on the alarm
+  time, 14c the label and access-word contacts; scan 5c is the quiet
+  phone after a SEEN departure, the still phone at the garage (the full
+  ladder), the clock-out and ARRIVAL MISSED 'by'; 5d is the departure
+  stamp (once, same day, a new time, a coordinator time, a new day) and
+  the pickup stamp (prep day, an old stamp ignored and replaced, a crew
+  tap kept); 13d is the card on alerts. 64 of 66 planted bugs caught (the
+  2 misses are covered by another rule). Sixth review: privacy adds the
+  reviewers' sentences and the planted bug run's new ones (entry verbs,
+  w/, verb-like street words, the part rule, split pairs, digit-by-digit
+  windows, label words as a contact) and the clean T-Mobile Arena, Court
+  St, Avenue of the Americas, Via Mizner and 7-Eleven; plan pins
+  boxesOnVan 'at_origin' with a stamp; scan 5e is the stamp lifecycle (a
+  lunch run, a return, 300 m away, no holder, two crews, the Undo,
+  another day, hours of silence, a failed clear write, only the shift's
+  own garage visit, a crew tap, prep past midnight then the morning, no
+  'Moving, no pickup' for tomorrow, and ARRIVAL MISSED with a coordinator
+  time); 13d adds 'at_origin' and an old-day stamp on the card. The scan
+  fake takes opts.failPatch. 100 of 105 planted bugs caught; each of the
+  5 misses is blocked by a second rule (the keypad word, the slash phone,
+  the spaced digits rule under the pair rule, the plan-day pickup check
+  under the plan-day evidence, the reset under the clear). The scan
+  test's fake now honors state, plan_date and the select column list on
+  order_departures reads, so a reader that forgets a column fails. There
+  are now 30 worker test files (31 with test-dashboard-client-security.mjs).
+  Seventh review: privacy adds the reviewers' sentences ('The 4417 at
+  the side door', a spot word before a verb-like street word, capitals
+  and glued entry verbs, comma and dot split digits, phone labels) and
+  the clean Head of Pond Rd, Two Holes of Water Rd, a curly apostrophe,
+  Loft & Garden, Martin Luther King Jr Blvd and the date windows; the
+  plan pins boxesOnVan 'unknown' only; scan 5c expects the ladder after a
+  clock-out and the van's own GPS time in ARRIVAL MISSED, 5e adds no
+  holder, two crews, a helper's lunch run, a holder gone, an unread
+  shift (the fake takes opts.failTrail) and no stamp while a crew is at
+  the garage, and 13d keeps the garage count
+  for 'nobody' and 'at_origin' beside a stamp. 126 of 134 planted bugs caught; 7 of the
+  8 misses are blocked by a second rule (the keypad word, the slash
+  phone, the plan-day pickup check, the reset under the clear, and the
+  entry 'in', the entry glue and the comma access number under the new
+  entry-code and comma digit rules), and the 8th (the stamp's shift for
+  the GPS time also when the van reads 'departed') is a judgement call.
+  Eighth review: privacy adds section 9 (the street names with a later
+  spot word, the 'of' and 'opens' sentences, the window dates, noon,
+  'or', clock minutes and hour lists, and the contact labels); the scan
+  fake now honors the six hour bound and the row limit on GPS reads
+  (newest first) and takes failDeparturesRead, failShiftsRead and
+  failLastPoint; scan 5f is a two-job day (the quiet van keeps job 1's
+  stamp while job 2's ladder runs, only job 1 is stamped at the
+  departure, a stale row and a Las Vegas job block nothing, a plan made
+  this tick counts, job 2 is stamped after job 1 arrives), the failed
+  plans and shifts reads, a crew quiet for over six hours, a failed
+  one-point read, ARRIVAL MISSED on an unread tick and no clock-in time
+  printed as GPS, plus two older rules that had no test (the stamp names
+  the shift whose own trail shows the garage, and a tick that never saw
+  the van moving writes no stamp). 39 of 39 round 8 planted bugs caught
+  (the round 7 bugs on the changed lines included); the round 7 set
+  still catches 110 of 118 (the 8 misses are the 7 blocked by a second
+  rule and the judgement call above; 16 more sit on lines round 8
+  changed and are planted again in the round 8 set).
+  Ninth review: privacy adds section 10 (the directions verbs, 'open' and
+  'unlock' before a code, position words, the hour list limits, the new
+  labels and the joining-word rule); scan 5g replays the reviewer's day
+  (job 1 reached at 11:54, the phone parked there and quiet, job 2 gets
+  LEAVE NOW and Late 10 in either read order, a point 500 m off is not
+  moving on, a point 14 km away stamps job 2), a second quiet phone in the
+  van, a stamp written at the stop cleared, an older arrived row with no
+  stamp, and ARRIVAL MISSED on a failed shifts read. 21 of 22 round 9
+  planted bugs caught (the 22nd drops the plan-day check on reached stops,
+  which changes nothing: a later job is only stamped on its own day); the
+  round 8 set still catches all 33 that apply (6 sit on lines round 9
+  changed and are planted again in the round 9 set).
+  Ninth review follow-up: plan 13 pins the Vegas words; scan 5d pins
+  the trip id through a new time and a coordinator time, and 5h replays
+  the reviewers' days: the trip that carried job 1 never stamps job 2
+  (quiet, 14 km on, back at the garage), a new garage departure does
+  (its newest garage point), two vans ranked by leave-by, both vans in
+  one tick, two phones in one van, a time change while out, a tick that
+  read no shift, and ARRIVAL MISSED on a failed read beside a quiet
+  helper. 22 of 24 planted bugs caught (the 2 misses change nothing: one
+  repeats the leftSeen check, the other the day the trip's time already
+  carries). The reviewers' simulations give the same pushes as the
+  reviewed commit on every day except the two-load van, which now gets
+  job 2's garage nags while quiet, as the live version does.
+  Tenth review: scan 5f, 5g and 5h now expect no GPS stamp while two jobs
+  are open (both garage ladders run once the phone is quiet; a crew tap
+  still stamps its own job) and 5g pins the reviewer's day where job 1's
+  saved trip id differed from its real garage visit (the ninth-review code
+  stamped job 2 there with job 1's trip). New 5h(2d) replays the two
+  phones whose garage points are 80 minutes apart, and new scan 5i pins a
+  job that cannot be planned yet as open, another day or market as no
+  block, a closed job with and without an arrival time, a tap today
+  versus yesterday, the day's only job, and a van back for a forgotten
+  item (cleared, nags while quiet on the way out, stamped again by its
+  new garage visit). Privacy adds section 11 (the code-naming words, the
+  digest's notes fallback, Open 24/7 and the new contact words) and the
+  Time change? quote 'Vendors arrive 1:30 PM; 4417 pin'. 30 of 31 round 10
+  planted bugs caught (the miss drops the trip id check that leftSeen
+  already makes); both old word lists fail the new privacy checks.
+  Eleventh review: privacy adds section 12 (plural and glued code words,
+  the keypad words, a label before the code, a part after the ZIP,
+  invisible characters in the place, the window, the digest notes and the
+  Time change? quote, and the new contact labels); scan 5j replays job 1
+  marked Fulfilled after arriving (parked, driving on, a crew tap while
+  parked then driving on, a new garage visit), job 1 moved to tomorrow
+  after arriving (planned on its new day, its arrival kept as
+  arrived_prev_at through a live tick and a coordinator time, an older
+  row with no stamp, a row with the day before's arrival), the Las Vegas
+  second crew at home (LEAVE NOW and Late 10, no stamp; driving off
+  stamps with its own clock-in trip) and tomorrow's job at today's stop.
+  Both new sections fail on the tenth-review commit 6483f5f. 22 of 25
+  round 11 planted bugs caught (two misses repeat the per-crew clock-in
+  rule, one changes nothing: a trip today is always newer than an earlier
+  day's arrival); the round 10 set still catches 29 of its 30 (the same
+  miss as before).
+
 ## Current uncommitted state (as of 2026-07-07)
 
 index.html has the one-line pending-payment fix described above staged

@@ -1085,7 +1085,7 @@ async function runDailyDigest(env) {
 
   const resp = await fetch(
     env.SUPABASE_URL +
-      '/rest/v1/orders?select=client_name,event_start_at,coconuts_qty,market,delivery_at_utc,venue,delivery_notes' +
+      '/rest/v1/orders?select=client_name,event_start_at,coconuts_qty,market,delivery_at_utc,venue,delivery_notes,delivery_request' +
       '&event_start_at=gte.' + todayStr +
       '&event_start_at=lte.' + horizonStr +
       '&stage=in.(deposit_paid,invoiced,paid_full)' +
@@ -1116,7 +1116,7 @@ async function runDailyDigest(env) {
   if (buyCoco > 0) {
     lines.push('🛒 *ORDER TODAY: ' + Math.ceil(buyCoco / 9) + ' boxes* (' + buyCoco + ' coconuts) for deliveries through ' + buyCutoff + ':');
     buyNow.forEach(r => {
-      if (r.coconuts_qty) lines.push('  • ' + (r.event_start_at || '').slice(0, 10) + ' — ' + (r.client_name || '?') + ' (' + r.coconuts_qty + ')');
+      if (r.coconuts_qty) lines.push('  • ' + (r.event_start_at || '').slice(0, 10) + ' — ' + (bannerName(r.client_name) || '?') + ' (' + r.coconuts_qty + ')');
     });
     lines.push('');
   }
@@ -1129,8 +1129,14 @@ async function runDailyDigest(env) {
         const boxes = Math.ceil(g.coconuts / 9);  // Weee sells 9-coconut boxes
         lines.push('*' + g.date + '* — ' + g.market.toUpperCase() + ' — ' + g.coconuts + ' coconuts (≈ ' + boxes + ' boxes)');
         g.events.forEach(e => {
-          const where = e.venue || (e.delivery_notes || '').split(',')[0] || '';
-          lines.push('  • ' + (e.client_name || 'Unnamed') + ' — ' + (e.coconuts_qty || 0) + (where ? ' @ ' + where : ''));
+          // Never the on-site location: a venue that is its 038 mirror
+          // reads as the venue it replaced, else the notes (tagPlace,
+          // 2026-12-07).
+          // Neither part prints when it carries access details (a gate
+          // code or a cell typed into the venue or the notes).
+          const notesHead = collapseSpaces((e.delivery_notes || '').split(',')[0]);
+          const where = telegramPlace(e, e.venue) || (placeHasAccessDetails(notesHead) ? '' : notesHead);
+          lines.push('  • ' + (bannerName(e.client_name) || 'Unnamed') + ' — ' + (e.coconuts_qty || 0) + (where ? ' @ ' + where : ''));
         });
         lines.push('');
       });
@@ -2588,7 +2594,10 @@ export async function runReconfirmationReplyScan(env) {
         counts.seen++;
         let order = orderCache.get(row.order_id);
         if (!order) {
-          order = ((await fetchSb(env, 'orders?select=id,client_name,venue,delivery_notes,market,delivery_at_utc&id=eq.' + encodeURIComponent(row.order_id) + '&limit=1')) || [])[0] || null;
+          // delivery_request lets reconfirmTag (cardJobTag, tagPlace) swap an
+          // on-site location mirror in venue for the venue it replaced, so
+          // the reply banner's tag never carries location words (2026-12-07).
+          order = ((await fetchSb(env, 'orders?select=id,client_name,venue,delivery_notes,market,delivery_at_utc,delivery_request&id=eq.' + encodeURIComponent(row.order_id) + '&limit=1')) || [])[0] || null;
           orderCache.set(row.order_id, order);
         }
         const market = marketKey(order && order.market);
@@ -2730,7 +2739,8 @@ export async function buildReconfirmationDigestLines(env) {
       '&delivery_at_utc=gte.' + lo + 'T00:00:00Z&delivery_at_utc=lt.' + hi + 'T00:00:00Z&order=delivery_at_utc.asc,id.asc') || [];
     const byId = new Map(orders.map((o) => [o.id, o]));
     const marketOf = (r) => marketKey((byId.get(r.order_id) || {}).market);
-    const nameOf = (r) => collapseSpaces((byId.get(r.order_id) || {}).client_name || (r.facts && r.facts.source && r.facts.source.client_name) || 'Unnamed');
+    // Names through bannerName (fourth review, 2026-12-07): never a phone typed into a name.
+    const nameOf = (r) => bannerName((byId.get(r.order_id) || {}).client_name || (r.facts && r.facts.source && r.facts.source.client_name)) || 'Unnamed';
     const sendToday = rows.filter((r) => ['ready', 'released', 'claimed'].includes(r.status) && r.send_after && dayInZone(Date.parse(r.send_after), marketOf(r)) <= dayInZone(nowMs, marketOf(r)));
     const held = rows.filter((r) => r.status === 'held' && daysBetween(dayInZone(nowMs, marketOf(r)), r.delivery_day) >= 0);
     const confirmed = rows.filter((r) => r.status === 'confirmed' && daysBetween(dayInZone(nowMs, marketOf(r)), r.delivery_day) >= 0);
@@ -2744,7 +2754,7 @@ export async function buildReconfirmationDigestLines(env) {
     const wouldQualify = (o) => !reconfirmMoneyRecorded(o) && reconfirmEligibility({ ...o, deposit_cents: 1, balance_cents: 0 }, nowMs).eligible;
     const unpaid = orders.filter((o) => String(o.stage || '') === 'invoiced' && wouldQualify(o));
     const stageOnly = orders.filter((o) => RECONFIRM_PAID_STAGES.includes(String(o.stage || '')) && wouldQualify(o));
-    const nameOfOrder = (o) => collapseSpaces(o.client_name || 'Unnamed');
+    const nameOfOrder = (o) => bannerName(o.client_name) || 'Unnamed';
     const reasons = [...new Set(held.flatMap((r) => r.hold_reasons || []))];
     let line = 'Reconfirmations: ' + sendToday.length + ' send today, ' + held.length + ' held' +
       (reasons.length ? ' (' + reconfirmReasonWords(reasons) + ')' : '') + ', ' + confirmed.length + ' confirmed, ' +
@@ -2845,7 +2855,7 @@ async function runDebriefScan(env) {
 
   const resp = await fetch(
     env.SUPABASE_URL +
-      '/rest/v1/orders?select=id,client_name,venue,coconuts_qty,delivery_at_utc' +
+      '/rest/v1/orders?select=id,client_name,venue,coconuts_qty,delivery_at_utc,delivery_request' +
       '&delivery_at_utc=gte.' + fiveHoursAgo.toISOString() +
       '&delivery_at_utc=lt.' + fourHoursAgo.toISOString(),
     { headers: sbHeaders(env) }
@@ -2865,11 +2875,15 @@ async function runDebriefScan(env) {
 
   const chatIds = (env.ALLOWED_CHAT_IDS || '').split(',').map(s => s.trim()).filter(Boolean);
   for (const r of rows) {
+    // Never the on-site location: a venue that is its 038 mirror reads as
+    // the venue it replaced, or nothing (tagPlace, 2026-12-07); never a
+    // venue that carries access details (telegramPlace).
+    const place = telegramPlace(r, r.venue);
     const lines = [
       '📝 *Post-event debrief* (delivery ~4h ago)',
       '',
-      '*' + (r.client_name || 'Unnamed') + '*',
-      r.venue ? '📍 ' + r.venue : '',
+      '*' + (bannerName(r.client_name) || 'Unnamed') + '*',
+      place ? '📍 ' + place : '',
       r.coconuts_qty ? '🥥 ' + r.coconuts_qty + ' coconuts' : '',
       '',
       'Any issues? Reply with numbers (e.g., "1, 7"):',
@@ -6385,7 +6399,9 @@ async function buildShiftSummaryText(env, row, workers) {
   // and this mirrors App.js loadOrders exactly.
   // or= includes null-market rows, matching the app which counts blank-market
   // orders toward every market (2026-08-03 audit parity fix, applied 08-06).
-  const orders = await fetchSb(env, 'orders?select=client_name,venue,coconuts_qty,stage,market,total_cents' +
+  // delivery_request rides along so the venue never prints the on-site
+  // location (tagPlace below, 2026-12-07).
+  const orders = await fetchSb(env, 'orders?select=client_name,venue,coconuts_qty,stage,market,total_cents,delivery_request' +
     '&or=(market.eq.' + encodeURIComponent(market) + ',market.is.null)' +
     '&stage=in.(invoiced,deposit_paid,paid_full,fulfilled,complete)' +
     '&delivery_at_utc=gte.' + day + 'T00:00:00Z' +
@@ -6397,7 +6413,8 @@ async function buildShiftSummaryText(env, row, workers) {
   } else {
     lines.push('Orders (' + day + ', ' + market.toUpperCase() + '):');
     orders.forEach(o => {
-      lines.push('· ' + (o.client_name || '?') + (o.venue ? ' @ ' + o.venue : '') +
+      const place = telegramPlace(o, o.venue); // never the on-site location or access details (2026-12-07)
+      lines.push('· ' + (bannerName(o.client_name) || '?') + (place ? ' @ ' + place : '') +
         ' - ' + fmtBoxes(o.coconuts_qty || 0) + ' boxes (' + (o.coconuts_qty || 0) + ' coconuts)');
     });
     lines.push('Total: ' + fmtBoxes(coco) + ' boxes (' + coco + ' coconuts)');
@@ -6409,7 +6426,7 @@ async function buildShiftSummaryText(env, row, workers) {
   // delivering tomorrow cannot be fulfilled or complete yet. Same
   // fake-noon UTC-day window convention as the ship query above.
   const prepDay = nextEtDay(day);
-  const prep = await fetchSb(env, 'orders?select=client_name,venue,coconuts_qty,stage,market' +
+  const prep = await fetchSb(env, 'orders?select=client_name,venue,coconuts_qty,stage,market,delivery_request' +
     '&or=(market.eq.' + encodeURIComponent(market) + ',market.is.null)' +
     '&stage=in.(invoiced,deposit_paid,paid_full)' +
     '&delivery_at_utc=gte.' + prepDay + 'T00:00:00Z' +
@@ -6418,7 +6435,8 @@ async function buildShiftSummaryText(env, row, workers) {
   if (prep.length) {
     lines.push('Prepping for tomorrow (' + prepDay + '):');
     prep.forEach(o => {
-      lines.push('· ' + (o.client_name || '?') + (o.venue ? ' @ ' + o.venue : '') +
+      const place = telegramPlace(o, o.venue); // never the on-site location or access details (2026-12-07)
+      lines.push('· ' + (bannerName(o.client_name) || '?') + (place ? ' @ ' + place : '') +
         ' - ' + fmtBoxes(o.coconuts_qty || 0) + ' boxes (' + (o.coconuts_qty || 0) + ' coconuts)');
     });
     lines.push('Prep total: ' + fmtBoxes(prepCoco) + ' boxes (' + prepCoco + ' coconuts)');
@@ -6438,7 +6456,7 @@ async function buildShiftSummaryText(env, row, workers) {
     if (Array.isArray(marked) && marked.length) {
       const mCoco = marked.reduce((s2, m) => s2 + (m.coconuts_qty || 0), 0);
       lines.push('Marked at clock-out (' + marked.length + ' order' + (marked.length === 1 ? '' : 's') + '):');
-      marked.forEach(m => lines.push('· ' + (m.client_name || '?') +
+      marked.forEach(m => lines.push('· ' + (bannerName(m.client_name) || '?') +
         (m.work_type === 'prep' ? ' (prep)' : '') +
         ' - ' + fmtBoxes(m.coconuts_qty || 0) + ' boxes'));
       lines.push('Marked total: ' + fmtBoxes(mCoco) + ' boxes (' + mCoco + ' coconuts)');
@@ -6995,8 +7013,12 @@ export function formatDeliveryDay(value) {
 
 // Pure: the banner for one order. Null when the request is not usable
 // (no window to announce, or no checked_at to guard the stamp on). Only
-// words already on the crew screens travel: client name, day, window,
-// on-site location. Never an email address or a phone number.
+// three things travel: client name, day and window. The on-site location
+// is NOT printed (2026-12-07, field flow phase A): it can hold a gate
+// code, a phone number or a door note, and banners show on lock screens.
+// The window prints only when it reads like a time (bannerWindow), else
+// 'time in HC Field' (review fix, 2026-12-07): it is free text too.
+// Never an email address or a phone number.
 // Exported for worker/test-delivery-confirmation.mjs.
 export function deliveryConfirmationMessage(row) {
   const dr = row && row.delivery_request;
@@ -7004,13 +7026,13 @@ export function deliveryConfirmationMessage(row) {
   const window = String(dr.window || '').trim();
   const checkedAt = String(dr.checked_at || '').trim();
   if (!window || !checkedAt) return null;
-  const client = String(row.client_name || '').trim() || 'Unnamed';
+  const client = bannerName(row.client_name) || 'Unnamed';
   // The request's own date first (the 034 contract says it equals the
   // row's delivery date); the row's date marker is the fallback.
   const day = formatDeliveryDay(dr.date) ||
     formatDeliveryDay(String(row.delivery_at_utc || '').slice(0, 10));
-  const location = String(dr.location || '').trim();
-  const body = [client, day, window, location].filter(Boolean).join(' · ');
+  const shownWindow = bannerWindow(window);
+  const body = [client, day, shownWindow === WINDOW_IN_APP ? 'time in HC Field' : shownWindow].filter(Boolean).join(' · ');
   return {
     title: 'Delivery time confirmed',
     body: body,
@@ -7358,6 +7380,19 @@ export function routeSanity({ meters, driveSeconds, endLat, endLng, originLat, o
 // A garage pickup is "seen" when any point in the last six hours was
 // within 400 m of the garage, or two points at least five minutes apart
 // were both within 600 m (a drive-through at the fence edge).
+// The time of the newest point near the garage, the visit a departure left
+// from (ninth review, 2026-12-09): the same 600 m as pickupSeenByGps, as
+// a plain ISO string so the same visit gives the same trip id every tick.
+export function garageVisitIso(recentPoints, base) {
+  let best = NaN;
+  for (const p of recentPoints || []) {
+    if (!p || !finite(p.lat) || !finite(p.lng) || distMeters(p.lat, p.lng, base.lat, base.lng) > 600) continue;
+    const ms = new Date(p.at).getTime();
+    if (finite(ms) && !(ms <= best)) best = ms;
+  }
+  return finite(best) ? new Date(best).toISOString() : null;
+}
+
 export function pickupSeenByGps(recentPoints, base) {
   const pts = (recentPoints || []).filter((p) => p && finite(p.lat) && finite(p.lng));
   const near = pts.filter((p) => distMeters(p.lat, p.lng, base.lat, base.lng) <= 600)
@@ -7370,6 +7405,36 @@ export function pickupSeenByGps(recentPoints, base) {
   }
   return false;
 }
+// With no garage: true only when the point is more than 800 m from every
+// usable reference spot (the crew's own clock-in and the market origin).
+// With neither usable it is false. Pure; shared by movementState and the
+// scan's departure facts so the two can never disagree.
+export function movedOffBothPoints(point, clockInPoint, origin) {
+  if (!point || !finite(point.lat) || !finite(point.lng)) return false;
+  const refs = [clockInPoint, origin].filter((r) => r && finite(r.lat) && finite(r.lng));
+  return refs.length > 0 && refs.every((r) => distMeters(point.lat, point.lng, r.lat, r.lng) > 800);
+}
+// Twelfth review (2026-12-12): a departure the GPS saw only counts as the
+// van heading for the job once it shows progress: the crew's newest point
+// is at least DEPARTURE_PROGRESS_M from every spot the boxes could still be
+// (the garage; with no garage the crew's own clock-in and the market
+// origin), or nearer the venue than to the nearest of those spots. A short
+// errand out of the garage with a phone that then goes quiet is neither.
+// Pure.
+export const DEPARTURE_PROGRESS_M = 5000;
+export function tripProgress(point, bases, dest) {
+  if (!point || !finite(point.lat) || !finite(point.lng)) return false;
+  const refs = (bases || []).filter((r) => r && finite(r.lat) && finite(r.lng));
+  if (!refs.length) return false;
+  const away = refs.map((r) => distMeters(point.lat, point.lng, r.lat, r.lng));
+  if (away.every((m) => m >= DEPARTURE_PROGRESS_M)) return true;
+  return !!dest && finite(dest.lat) && finite(dest.lng) && distMeters(point.lat, point.lng, dest.lat, dest.lng) < Math.min(...away);
+}
+// A stamp is not written before the job's own leave-by less this much: a
+// van that left for an errand hours before it needs to is not the van
+// leaving for the job, and the stamp's window (drive time plus half an
+// hour) could otherwise reach past the due time of a long drive.
+export const DEPARTURE_EARLIEST_MS = 90 * 60000;
 export function movementState({ marketHasGarage, origin, dest, clockInPoint, newestPoint, recentPoints, nowMs, pickupSeenAt, pickupSource, hasOpenShift }) {
   if (hasOpenShift === false || (!clockInPoint && !newestPoint)) return 'nobody';
   if (!classifyShiftLocationReport(newestPoint, nowMs).fresh) return 'unknown';
@@ -7386,10 +7451,20 @@ export function movementState({ marketHasGarage, origin, dest, clockInPoint, new
     if (!pickupSeen && clockInPoint && finite(clockInPoint.lat) && d(newestPoint, clockInPoint) > NO_PICKUP_RADIUS_M) return 'moving_no_pickup';
     return 'at_origin';
   }
-  if (!origin || !finite(origin.lat)) return 'unknown';
-  if (d(newestPoint, origin) <= 500 && dest && finite(dest.lat) && d(origin, dest) <= 500) return 'arrived';
-  if (d(newestPoint, origin) > 800) return 'departed';
-  return 'at_origin';
+  // Eleventh review (2026-12-09): with no garage each crew is measured from
+  // ITS OWN clock-in spot when it has one. The market's origin is the first
+  // crew's clock-in (the route still starts there), so a second crew who
+  // clocked in at home 5 km away read 'departed' all day without moving:
+  // the next job's ladder went quiet and ARRIVAL MISSED said the boxes left.
+  const from = clockInPoint && finite(clockInPoint.lat) && finite(clockInPoint.lng) ? clockInPoint : origin;
+  if (!from || !finite(from.lat)) return 'unknown';
+  if (d(newestPoint, from) <= 500 && dest && finite(dest.lat) && d(from, dest) <= 500) return 'arrived';
+  // Twelfth review (2026-12-12): a crew has left only when it is more than
+  // 800 m from BOTH its own clock-in spot and the market's origin (where
+  // the boxes are). A second crew who clocked in at home and then drove to
+  // the hub read 'departed' while standing at the boxes, which silenced the
+  // whole ladder for the job.
+  return movedOffBothPoints(newestPoint, clockInPoint, origin) ? 'departed' : 'at_origin';
 }
 
 // ── which banner, if any, this tick ──────────────────────────────────
@@ -7456,16 +7531,499 @@ export async function departureQueueId(orderId, arriveAtIso, stage, index) {
   return uuidFromDigest(new Uint8Array(digest));
 }
 
+// ── banner privacy (2026-12-07, field flow phase A) ──────────────────
+// The on-site location (delivery_request.location) may hold a gate code,
+// a phone number or a door note, and migration 038 copies it into
+// orders.venue while it is set (venue_before keeps the venue it replaced).
+// No banner, push, lock-screen card or automatic Telegram text (alerts,
+// the 8am digest, the shift summary, the debrief prompt) prints it. Routing
+// is NOT changed: departureDestination still hands the real text to the
+// router; only the printed words change. Not covered: the owner's own
+// Claudia chat answers (he asks, the model reads the order list) and the
+// customer's reconfirmation email (Sidd chose to keep its Drop off line).
+function requestOf(order) {
+  const dr = order && order.delivery_request;
+  return dr && typeof dr === 'object' && !Array.isArray(dr) ? dr : null;
+}
+// True when text is the on-site location (the 038 venue mirror), compared
+// with spaces collapsed and case ignored.
+function isLocationMirror(order, text) {
+  const dr = requestOf(order);
+  const loc = dr ? collapseSpaces(dr.location).toLowerCase() : '';
+  return !!loc && collapseSpaces(text).toLowerCase() === loc;
+}
+// The venue the mirror replaced, or ''.
+function venueBeforeMirror(order) {
+  const dr = requestOf(order);
+  return dr ? collapseSpaces(dr.venue_before) : '';
+}
+// True when a place text carries access details (review fix, 2026-12-07,
+// from the HC App H1 review). The delivery notes are free text
+// ('Address, loading dock, call on arrival'), and when the invoice
+// address is incomplete they become the banner destination, so a gate
+// code or a cell typed there would reach a lock screen.
+//
+// The text is first folded (foldLookalikes): fullwidth digits become
+// ASCII and every dash form ('–', '‐', '—', '−') becomes '-', so a number
+// pasted from Word, Outlook or a PDF reads like a typed one (fourth
+// review, 2026-12-07).
+//
+// Access details are:
+//   - an '@' (an email);
+//   - an access word that is never part of an address: code, passcode,
+//     password, keypad, combo, combination, lockbox, keybox, keysafe,
+//     buzz, buzzer, intercom, alarm, call, text, cell, phone, mobile, tel;
+//   - a code word glued into another word or a number ('gatecode',
+//     'keycode', 'code4417', 'keypad4417', 'Lockbox4417', 'Callbox',
+//     'Key box', 'key safe') (third review);
+//   - gate, pin, door, entry, entrance, access, key, lock, lock box,
+//     opener (or a code word) with a number of two or more digits right
+//     after it ('gate 4417', 'side door #12', 'gate is 4417', 'Gate
+//     (4417)', 'lock 4-4-1-7'). Alone these words are also street and
+//     venue names (Ocean Gate Dr, Pin Oak Ln, Key Biscayne, 1 Lock St);
+//   - '#' with three or more digits ('#4417');
+//   - a phone: seven or more digits in one run, or ten or more split by
+//     slashes, with a ZIP+4, street ordinals ('111th') and a Queens house
+//     number before a numbered street ('35-20 147 St') left out;
+//   - ANY number of three or more digits that is not in an address
+//     position (fourth review, 2026-12-07: an allow list, because every
+//     round of word rules missed a new phrasing such as 'gate number is
+//     4417', 'Side gate, 4417' or 'Enter 4417 at the gate'). A number
+//     prints only as: a house or street number at the start of a
+//     comma-separated part and followed by one to four name words up to
+//     the part's end ('1150 Broadway', '230 Fifth Rooftop', '52-11 111th
+//     St'; never a sentence, a verb-like street word or a spot word such
+//     as gate, door, side or back, sixth review), or followed within three name
+//     words by a street word ('Pier 94 711 12th Ave', 'Wynn 3131 Las Vegas
+//     Blvd'; never sentence words such as 'at the' or 'then', and never
+//     right after 'enter', 'punch' or 'dial'); a ZIP after a state ('NY
+//     11968', 'NY 11968-1234', 'ny 11968', 'New York 11968'); a
+//     labelled number (Suite, Ste, Unit, Apt, Floor, Pier, Route, Rte,
+//     Exit, Hwy, Studio, Building, Bldg, Hall, Terminal, Level, Tower,
+//     Wing, PO Box, 'I-495', 'NY-27'), with the house number before it
+//     ('199 Route 25A'); 'The 1896' at the start of a part;
+//     or a street ordinal ('12th'). Numbers of one or two digits always
+//     print, and so do clock times ('1:30'). A run of three or more
+//     single digits split by spaces ('4 4 1 7') counts as one number.
+//     Everything else hides, which is the safe direction: a venue such as
+//     'Tribeca 360' or a date prints as the clean venue or 'the venue'.
+// Street addresses ('12 Dune Rd, Southampton, NY 11968', 'Suite 200',
+// 'Key Biscayne', 'Block 12, Lot 5', 'PO Box 12', '12 Westgate Rd') carry
+// none. A bare code at the start of a part followed only by name words
+// ('Seaside Club, 4417 Dune') cannot be told from a house number and
+// prints; followed by a sentence ('4417 at the gate', '4417 drive up to
+// the barn', '4417 back gate') it hides (sixth review, 2026-12-07).
+// Exported for worker/test-banner-privacy.mjs.
+// A word joined to a letter by a hyphen is part of a name ('T-Mobile
+// Arena', sixth review), so it is not an access word on its own.
+const PLACE_ACCESS_WORDS = /(?<![a-z]-)\b(code|codes|passcode|password|keypad|combo|combination|lockbox|keybox|keysafe|buzz|buzzer|intercom|alarm|call|text|cell|phone|mobile|tel)\b/i;
+const PLACE_ACCESS_COMPOUND = /\b[a-z]*codes?(?![a-z])|\b(?:keypad|callbox|lockbox|keybox|keysafe|passcode|password)|\bkey\s*(?:box|safe)\b/i;
+// Seventh review (2026-12-07): a code typed digit by digit with commas
+// or dots ('Pin 4,4,1,7', 'Gate 4. 4. 1. 7') counts too.
+const PLACE_ACCESS_NUMBER = /\b(?:codes?|keypads?|(?:key|pin|code)\s*pads?|key\s*fobs?|fobs?|key\s*cards?|padlocks?|deadbolts?|smart\s*locks?|passcode|password|combo|combination|lock(?:\s*box)?|alarm|pins?|gates?|doors?|entry|entrance|access|keys?|callbox|opener)\s*(?:is\s+|no\.?\s*|number\s+)?[\s#:=(-]*(?:\d(?:[\s.-]?\d)+|\d(?:\s*[\s.,]\s*\d\b){2,})(?!\d|(?:st|nd|rd|th)\b)/i;
+// Street words a street number may stand before (within three words).
+const PLACE_STREET_WORDS = 'st|street|ave|avenue|av|rd|road|blvd|boulevard|dr|drive|ln|lane|hwy|highway|pl|place|way|ct|court|pkwy|parkway|ter|terrace|tpke|turnpike|sq|square|plz|plaza|cir|circle|trl|trail|loop|row|path|pike|walk|expy|expressway|aly|alley|broadway|bowery';
+// Fifth review (2026-12-07): the words between a street number and its
+// street word are name words ('290 Old Montauk Hwy'), never sentence
+// words, and the number never follows a code-entry verb. Otherwise
+// 'Enter 4417 at the Shore Rd gate' or 'Gate opens with 4417 then drive
+// up' read as street numbers and printed.
+// Eighth review (2026-12-08): 'open', 'opens', 'unlock' and 'unlocks' are
+// sentence words too ('Seaside Club, 4417 opens Dune Rd gate').
+// Ninth review (2026-12-09): so are the directions verbs and who-goes
+// words ('Pool house, 4417 take side path', '4417 go back way', '4417 out
+// back way', '4417 vendors side drive'); 'head' stays a name word ('400
+// Head of Pond Rd').
+const PLACE_FILLER_WORDS = 'the|then|and|or|on|at|to|up|in|into|off|onto|your|my|our|their|a|an|down|through|thru|around|by|for|with|from|past|via|toward|towards|near|behind|of|is|it|use|enter|punch|dial|press|ring|open|opens|unlock|unlocks|take|takes|go|goes|follow|follows|try|come|comes|bring|get|deliver|pull|out|vendor|vendors|staff|crew';
+// Sixth review (2026-12-07): more entry phrasings ('punch in', 'key in',
+// 'hit', 'push', 'tap', 'opens with', 'w/', 'Enter - 4417', 'Enter...4417'),
+// and a street word that is also a verb ('drive', 'walk', 'way') counts
+// only with a name word before it ('12 Ocean Dr'), never right after the
+// number ('4417 drive up to the house'), unless another street word
+// follows it ('209 Court St').
+// Ninth review (2026-12-09): 'open' and 'unlock' before a code are entry
+// verbs too ('Pool house unlock 4417 Dune Rd'). 'Open 24/7' prints the
+// fallback (tenth review: '24/7' reads as one 3-digit number), the safe
+// side; 'Open Road Cafe, 12 Main St' prints.
+const PLACE_ENTRY_VERBS = 'enter|punch|dial|press|type|key|input|ring|use|code|hit|push|tap|with|buzz|open|opens|unlock|unlocks';
+const PLACE_VERB_STREET_WORDS = 'drive|walk|way|path|place|loop|row|court|circle|square|plaza|trail|lane|terrace|pike|alley';
+// Seventh review (2026-12-07): a spot word (back, side, front, rear,
+// gate, door, garage, dock, loading) right before a verb-like street word
+// is not a name word ('4417 back way in', '4417 side drive up to the
+// house'), and the entry phrasings take a hyphen and more glue
+// ('Tap-in 4417', 'Enter=4417', 'Press *4417').
+const PLACE_NONVERB_STREET_WORDS = PLACE_STREET_WORDS.split('|').filter((w) => !PLACE_VERB_STREET_WORDS.split('|').includes(w)).join('|');
+const PLACE_SPOT_VERB = '(?:back|side|front|rear|gate|door|garage|dock|loading)\\s+(?:' + PLACE_VERB_STREET_WORDS + ')\\b(?!\\s+(?:' + PLACE_STREET_WORDS + ')\\b)';
+const PLACE_NAME_WORD = '(?:(?!' + PLACE_SPOT_VERB + ')(?!(?:' + PLACE_FILLER_WORDS + ')\\b)[a-z][a-z\'.]*|\\d{1,3}(?:st|nd|rd|th)?)';
+// Eighth review (2026-12-08): the spot word rule above is for the word
+// right after the number. A later name word may be a spot word when its
+// verb-like street word ends the part, since that is a street name
+// ('135 West Gate Drive, Huntington' (Oheka Castle), '150 Stone Gate Lane',
+// '120 Harbor Side Drive'); '4417 north side drive up to the house' still
+// hides.
+const PLACE_LATER_NAME_WORD = '(?:(?!' + PLACE_SPOT_VERB + '(?!\\.?\\s*(?:[,;]|$)))(?!(?:' + PLACE_FILLER_WORDS + ')\\b)[a-z][a-z\'.]*|\\d{1,3}(?:st|nd|rd|th)?)';
+// 'of' or 'of the' joins name words, but never right after a spot word or
+// left or right ('Seaside Club, 4417 opens rear of Dune Rd'; eighth review),
+// nor after a position word ('4417 end of Dune Rd'; ninth review).
+const PLACE_NAME_OF = '(?:(?<!\\b(?:back|side|front|rear|gate|door|garage|dock|loading|left|right|end|top|bottom|corner))\\s+of(?:\\s+the)?(?=\\s))?';
+// A number is a house number when up to three name words and then a
+// street word follow it ('290 Old Montauk Hwy'), or (seventh review) when
+// up to five name words, joined by 'of' or 'of the' if need be, and then
+// a street word that is not also a verb end the part ('400 Head of Pond
+// Rd, Water Mill', '1000 Martin Luther King Jr Blvd, Newark').
+const PLACE_STREET_NUMBER = new RegExp('(?<!(?:\\b(?:' + PLACE_ENTRY_VERBS + ')(?:[\\s-]*in)?|\\bw\\/)\\s*[:#.\\/*=>~-]*\\s*)\\b\\d+[a-z]?(?:-\\d+[a-z]?)?(?!\\s+(?:' + PLACE_VERB_STREET_WORDS + ')\\b(?!\\s+(?:' + PLACE_STREET_WORDS + ')\\b))(?=\\s+(?:' + PLACE_NAME_WORD + '\\s+(?:' + PLACE_LATER_NAME_WORD + '\\s+){0,2})?(?:' + PLACE_STREET_WORDS + ')\\b|\\s+' + PLACE_NAME_WORD + PLACE_NAME_OF + '(?:\\s+' + PLACE_LATER_NAME_WORD + PLACE_NAME_OF + '){0,4}\\s+(?:' + PLACE_NONVERB_STREET_WORDS + ')\\.?\\s*(?:[,;]|$))', 'gi');
+// An entry verb (optionally with 'in') right before a number of three or
+// more digits is a code, whatever follows ('PUNCH IN 44170', 'Enter
+// *4417 Dune Rd'); it is checked before the state and ZIP rule, which
+// would otherwise read 'IN 44170' as Indiana (seventh review).
+const PLACE_ENTRY_CODE = new RegExp('\\b(?:' + PLACE_ENTRY_VERBS + ')(?:[\\s-]*in)?\\s*[:#.\\/*=>~-]*\\s*\\d(?:[\\s.,-]?\\d){2,}', 'i');
+// A number that starts a part is a house number only when one to four
+// name words follow it up to the part's end (sixth review, 2026-12-07):
+// no sentence word, no verb-like street word and no spot word, so
+// 'Seaside Club, 4417 drive up to the barn', 'Pool house, 4417 way in
+// back' and 'Seaside Club, 4417 back gate' hide, while '1150 Broadway',
+// '230 Fifth Rooftop' and '1 Hotel South Beach' print.
+// Ninth review (2026-12-09): a position word too ('Seaside Club, 4417 end of
+// Dune Rd').
+// Tenth review (2026-12-09): and the words that name the code itself
+// after it ('Back barn, 4417 pin', 'Seaside Club, 4417 key pad', '12 Dune
+// Rd, Southampton, NY 11968, 4417 access', 'Barn, 4417 padlock'). A real
+// street name still prints: '12 Pin Oak Ln' and '6 Key West Ln' are read
+// as a street number first.
+// Eleventh review (2026-12-09): each spot word also in the plural
+// ('4417 padlocks', '4417 latches'), glued code compounds ('4417 pinpad',
+// '4417 keyfob', '4417 keycard', '4417 combolock') and the keypad words
+// security, star, pound, hash and alarm.
+const PLACE_PART_SPOT_WORDS = 'gate|gates|door|doors|entrance|entry|side|back|front|rear|left|right|garage|dock|loading|keypad|box|lock|lot|spot|end|top|bottom|corner'
+  + '|pin|pins|key|keys|access|opener|padlock|fob|disarm|arm|deadbolt|smartlock|latch|code|codes|combo|combination|passcode|password'
+  + '|security|star|pound|hash|alarm';
+const PLACE_CODE_COMPOUND = '(?:key|pin|code|combo|smart|dead|pad|card|lock|gate|door|push|touch)(?:pad|lock|fob|card|bolt|code|box|safe|button)(?:s|es)?\\b';
+// 'Via' starts many street names ('200 Via Mizner, Boca Raton'), so it
+// stays a name word here.
+const PLACE_PART_FILLER_WORDS = PLACE_FILLER_WORDS.split('|').filter((w) => w !== 'via').join('|');
+const PLACE_PART_WORD = '(?!(?:' + PLACE_PART_FILLER_WORDS + '|' + PLACE_VERB_STREET_WORDS + ')\\b)(?!(?:' + PLACE_PART_SPOT_WORDS + ')(?:s|es)?\\b)(?!' + PLACE_CODE_COMPOUND + ')[a-z][a-z\'.&-]*';
+// '&', '+', 'and' or 'of' may join two part words ('620 Loft & Garden',
+// '230 Fifth Rooftop Bar & Lounge'; seventh review).
+const PLACE_PART_HOUSE = new RegExp('(^|[,;]\\s*)(?:the\\s+)?\\d+[a-z]?(?:-\\d+[a-z]?)?(?=\\s+' + PLACE_PART_WORD + '(?:(?:\\s+(?:&|\\+|and|of))?\\s+' + PLACE_PART_WORD + '){0,3}\\s*(?:[,;]|$))', 'gi');
+// 'The 1896' alone as a part is a venue name. Only when the part ends
+// right after the number (seventh review): 'The 4417 at the side door'
+// is a code.
+const PLACE_PART_THE = /(^|[,;]\s*)the\s+\d+(?=\s*(?:[,;]|$))/gi;
+const PLACE_LABEL_NUMBER = /\b(?:suite|ste|unit|apt|apartment|fl|floor|pier|piers|route|rte|rt|exit|hwy|highway|studio|studios|building|bldg|hall|terminal|level|lvl|tower|wing|p\.?\s*o\.?\s*box|po\s+box)\.?\s*-?\s*\d+[a-z]?\b|\b(?:I|US|NY|NJ|CT|FL|CR|SR)-\d+\b/gi;
+const PLACE_STATE_ZIP = /\b(?:AL|AK|AZ|AR|CA|CO|CT|DE|DC|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|MS|MO|MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|OK|OR|PA|RI|SC|SD|TN|TX|UT|VT|VA|WA|WV|WI|WY|PR)\.?,?\s+\d{5}(?:-\d{4})?\b/g;
+// Fifth review (2026-12-07): a ZIP after a lower-case or dotted state
+// code that is not an English word ('ny 11968', 'N.Y. 11968') or after a
+// spelled-out state ('New York 11968', 'Florida 33139') is a ZIP too. A
+// ZIP after a town alone ('Southampton 11968') still hides.
+const PLACE_STATE_NAMES = 'alabama|alaska|arizona|arkansas|california|colorado|connecticut|delaware|florida|georgia|hawaii|idaho|illinois|indiana|iowa|kansas|kentucky|louisiana|maine|maryland|massachusetts|michigan|minnesota|mississippi|missouri|montana|nebraska|nevada|new\\s+hampshire|new\\s+jersey|new\\s+mexico|new\\s+york|north\\s+carolina|north\\s+dakota|ohio|oklahoma|oregon|pennsylvania|rhode\\s+island|south\\s+carolina|south\\s+dakota|tennessee|texas|utah|vermont|virginia|washington|west\\s+virginia|wisconsin|wyoming|puerto\\s+rico';
+const PLACE_STATE_ZIP_LOOSE = new RegExp('\\b(?:' + PLACE_STATE_NAMES + '|ny|nj|ct|fl|nv|ca|pa|ma|tx|ga|nc|sc|va|md|dc|il|n\\.\\s?y|n\\.\\s?j)\\.?,?\\s+\\d{5}(?:-\\d{4})?\\b', 'gi');
+const PLACE_ORDINAL = /\b\d+(?:st|nd|rd|th)\b/gi;
+// Eleventh review (2026-12-09): a US address ends at its ZIP, so a part
+// that starts with a 3+ digit number right after a state plus ZIP is
+// never a house number ('12 Dune Rd, Southampton, NY 11968, 4417 anything').
+const PLACE_AFTER_ZIP = new RegExp(PLACE_STATE_ZIP.source + '\\s*[,;]\\s*(?:the\\s+)?\\d{3,}');
+const PLACE_AFTER_ZIP_LOOSE = new RegExp(PLACE_STATE_ZIP_LOOSE.source + '\\s*[,;]\\s*(?:the\\s+)?\\d{3,}', 'i');
+const PLACE_QUEENS_HOUSE = new RegExp('(^|[,;]\\s*)\\d{1,3}-\\d{1,3}(?=\\s+\\d{1,3}(?:st|nd|rd|th)?\\s+(?:' + PLACE_STREET_WORDS + ')\\b)', 'gi');
+// Fullwidth digits to ASCII (NFKC), every dash or minus form to '-',
+// and curly apostrophes to a plain one ('Captain's Neck Ln' typed with a
+// curly apostrophe; seventh review).
+// Eleventh review (2026-12-09): invisible format characters (zero-width
+// space and joiners, word joiner, soft hyphen, BOM) are dropped, so a code
+// with one between its digits ('gate 4<ZWSP>4<ZWSP>1<ZWSP>7') reads as 4417.
+function foldLookalikes(text) {
+  let t = String(text == null ? '' : text);
+  try { t = t.normalize('NFKC'); } catch { /* keep the raw text */ }
+  return t.replace(/[\p{Cf}\u034F\u180E]/gu, '').replace(/[\u2010-\u2015\u2212\u2043\uFE58\uFE63\uFF0D]/g, '-').replace(/[\u2018\u2019\u02BC]/g, "'");
+}
+// The word and code checks above, with no number or phone count.
+// bannerWindow uses this too (its own number rules already refuse a
+// phone or a bare code), so the two filters can never drift apart.
+function textHasAccessWords(text) {
+  const t = foldLookalikes(text);
+  return t.includes('@') || PLACE_ACCESS_WORDS.test(t) || PLACE_ACCESS_COMPOUND.test(t) || PLACE_ACCESS_NUMBER.test(t) || /#\s*\d{3,}/.test(t);
+}
+// True when a number of three or more digits sits outside every address
+// position listed above.
+function placeHasStrayNumber(t) {
+  if (PLACE_ENTRY_CODE.test(t)) return true;
+  if (PLACE_AFTER_ZIP.test(t) || PLACE_AFTER_ZIP_LOOSE.test(t)) return true;
+  // Three or more single digits apart, by spaces, commas or dots ('4 4 1
+  // 7', '4, 4, 1, 7'; seventh review added the commas and dots).
+  if (/\b\d(?:\s*[\s,.]\s*\d\b){2,}/.test(t)) return true;
+  // A labelled number becomes the word 'lbl', not a space, so the house
+  // number before it is still followed by a word ('199 Route 25A' reads
+  // as '199 lbl', a house number; fifth review, 2026-12-07).
+  const rest = t.replace(PLACE_STATE_ZIP, ' ').replace(PLACE_STATE_ZIP_LOOSE, ' ').replace(PLACE_LABEL_NUMBER, ' lbl ').replace(PLACE_STREET_NUMBER, ' ')
+    .replace(PLACE_PART_THE, '$1').replace(PLACE_PART_HOUSE, '$1').replace(PLACE_ORDINAL, ' ');
+  // Short numbers typed side by side ('44 17', '4 4 17') read as one
+  // number, so a code split into pairs hides like '4417' (sixth review).
+  // Labels, house numbers and ZIPs are taken out first, so 'Pier 94, 711
+  // 12th Ave' and 'Block 12, Lot 5' still print.
+  if ((rest.match(/\b\d{1,2}(?:(?:\s+|\s*,\s*)\d{1,2}\b)+/g) || []).some((run) => run.replace(/\D/g, '').length >= 3)) return true;
+  return (rest.match(/\d+(?:[-.\/]\d+)*/g) || []).some((n) => n.replace(/\D/g, '').length >= 3);
+}
+export function placeHasAccessDetails(text) {
+  const t = foldLookalikes(text);
+  if (textHasAccessWords(t)) return true;
+  const rest = t.replace(/\b\d{5}-\d{4}\b/g, ' ').replace(PLACE_QUEENS_HOUSE, '$1').replace(PLACE_ORDINAL, ' ');
+  if (/\d(?:[\s().-]*\d){6,}/.test(rest) || /\d(?:[\s().\/-]*\d){9,}/.test(rest)) return true;
+  return placeHasStrayNumber(t);
+}
+// What a banner prints instead of a place it must not show: the venue
+// before the mirror, else the venue itself when it is not the mirror,
+// else 'the venue'. Each only when it carries no access details.
+function cleanPlaceFallback(order) {
+  const before = venueBeforeMirror(order);
+  if (before && !placeHasAccessDetails(before)) return before;
+  const venue = collapseSpaces(order && order.venue);
+  if (venue && !isLocationMirror(order, venue) && !placeHasAccessDetails(venue)) return venue;
+  return 'the venue';
+}
+// The words a banner prints for a destination: the text itself, or the
+// fallback above when the text is the on-site location or carries access
+// details. Exported for worker/test-banner-privacy.mjs.
+export function bannerPlace(order, text) {
+  const t = collapseSpaces(text);
+  if (isLocationMirror(order, t) || placeHasAccessDetails(t)) return cleanPlaceFallback(order);
+  return t;
+}
+// The place an automatic Telegram text prints in full ('@ Seaside Club'):
+// tagPlace's choice, or nothing when that carries access details.
+function telegramPlace(order, text) {
+  const t = tagPlace(order, text);
+  return placeHasAccessDetails(t) ? '' : t;
+}
+// The source a tag word is taken from: the text itself, or the venue
+// before the mirror ('' when there is none) when the text is the on-site
+// location. Exported for worker/test-banner-privacy.mjs.
+export function tagPlace(order, text) {
+  return isLocationMirror(order, text) ? venueBeforeMirror(order) : collapseSpaces(text);
+}
+// The destination text a banner or a tag starts from (review fix,
+// 2026-12-07). A plan whose destination came from the venue is read from
+// the order's CURRENT venue, never the stored plan text: the plan is
+// rewritten once per 5-minute tick, so right after the owner edits or
+// clears the on-site location the stored text can still be the OLD
+// location, which no longer equals the request's location and would
+// print. Without the order, the stored text.
+function planPlace(order, plan) {
+  const p = plan || {};
+  if (order && p.dest_source === 'venue') return collapseSpaces(order.venue);
+  return collapseSpaces(p.dest_address);
+}
+
+// ── banner-safe window text (review fix, 2026-12-07) ─────────────────
+// The delivery window is free text (1 to 80 characters, migration 038;
+// the invoice window too), so a gate code or a phone number typed into it
+// would reach a lock screen and Telegram word for word. A banner prints
+// the window only when it reads like a time: every number in it is a
+// clock ('2', '10:30', '9.30', '1030am', the '3:30/4' pair), at most 4
+// numbers and 12 digits in all, and no '@', '$', '#' or access word (gate,
+// code, door, call, phone and the like). Anything else prints as
+// WINDOW_IN_APP and the real text stays in HC Field. '' for no window.
+// Exported for worker/test-banner-privacy.mjs.
+export const WINDOW_IN_APP = 'in HC Field';
+const WINDOW_ACCESS_WORDS = /\b(gate|gates|code|codes|door|doors|entrance|entry|access|buzz|buzzer|intercom|key|keys|keypad|combo|combination|alarm|lock|locks|lockbox|password|passcode|pin|call|text|cell|phone|mobile|tel|ext|contact|apt|unit|suite|room|floor|dock|lobby|security|concierge)\b/i;
+// A month or weekday word, or a '/', right before a number: that number
+// is a day of the month ('Dec 12', 'Sat 12/12'), not half of a code.
+const WINDOW_DATE_BEFORE = /(?:\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|mon|tues?|wed(?:nes)?|thu(?:rs?)?|fri|sat(?:ur)?|sun)(?:day)?\.?,?|\/)\s*$/i;
+// A code typed digit by digit or in pairs ('4-4-1-7', '4, 4, 1, 7', '21
+// 12') is not a time, even though every piece reads as a clock (sixth and
+// seventh reviews). A day of the month before a time range is a date, not
+// a pair ('Dec 12 2-4pm', 'Sat 12/12 2-4pm', 'Jan 9 12-2pm'), and 'Dec 12
+// 2pm', 'Dec 12 2 pm' and 'Dec 12 2:30 PM' print as before.
+// Eighth review (2026-12-08): a one-digit day before a one-digit range
+// ('Saturday, December 5, 1-3 PM', 'Dec 5 1-3 PM', 'Sat 12/5 2-4 PM'), a
+// day before 'noon' or before 'or' and another hour ('Dec 11, 12 noon',
+// 'Dec 12, 2 or 3pm'), the minutes of one clock beside the hour of the
+// next ('9.30, 10.30', '2:30, 3', '1:30, 2 latest') and a short list of
+// hours ending in am or pm ('2, 3 or 4 pm') are times, not codes. '44, 17',
+// '12.44, 17', '4.4, 17' and 'Mon 4/4 1-7' still hide.
+function windowHasSplitCode(w) {
+  for (const m of w.matchAll(/\b\d(?:\s*[-\/\s,.]\s*\d\b){2,}/g)) {
+    if (WINDOW_DATE_BEFORE.test(w.slice(0, m.index)) && /^\d\s*[\s,.\/]\s*\d\s*-\s*\d$/.test(m[0])) continue;
+    return true;
+  }
+  for (const m of w.matchAll(/\b\d{1,2}(?:\s+|\s*,\s*)\d{1,2}\b/g)) {
+    const before = w.slice(0, m.index);
+    const after = w.slice(m.index + m[0].length);
+    const [first, second] = m[0].split(/[\s,]+/).map(Number);
+    if (/^\s*(?:[ap]\.?m\b|:)/i.test(after)) continue;
+    if (/\d[:.]$/.test(before) && /^\d{2}\b/.test(m[0]) && (second <= 12 || /^[:.]\d{2}\b/.test(after))) continue;
+    if (WINDOW_DATE_BEFORE.test(before) && /^\s*(?:(?:-|to\b|or\b|and\b)\s*\d|noon\b|midnight\b)/i.test(after)) continue;
+    // Every hour in the list is 1 to 12 ('4, 4 or 17 pm' hides; ninth review).
+    if (first >= 1 && first <= 12 && second >= 1 && second <= 12 && /^\s*(?:,\s*(?:1[0-2]|0?[1-9])\s*)*(?:or|and)\s+(?:1[0-2]|0?[1-9])(?::[0-5]\d)?\s*[ap]\.?m\b/i.test(after)) continue;
+    return true;
+  }
+  return false;
+}
+function windowClockShape(num, after) {
+  let m = /^(\d{1,2})(?:[:.](\d{2}))?$/.exec(num);
+  if (m) return Number(m[1]) <= 24 && (m[2] === undefined || Number(m[2]) <= 59);
+  // Three or four digits are a clock only with an am or pm right after
+  // ('1030am', '930 pm'); a bare '4417' never is.
+  m = /^(\d{1,2})(\d{2})$/.exec(num);
+  return !!m && /^\s?[ap]\.?m?\b/i.test(after) && Number(m[1]) >= 1 && Number(m[1]) <= 12 && Number(m[2]) <= 59;
+}
+export function bannerWindow(text) {
+  // Folded first (fourth review, 2026-12-07): fullwidth digits and every
+  // dash form read as plain ones, and the folded text is what prints.
+  const w = foldLookalikes(text || '').trim();
+  if (!w) return '';
+  // Its own word list, plus every word and code check the place filter
+  // uses (third review, 2026-12-07: 'Noon, keypad 4-4-1-7' printed).
+  if (/[@$#]/.test(w) || WINDOW_ACCESS_WORDS.test(w) || textHasAccessWords(w)) return WINDOW_IN_APP;
+  // A code typed digit by digit or in pairs (windowHasSplitCode above).
+  if (windowHasSplitCode(w)) return WINDOW_IN_APP;
+  // 12 digits at most (fourth review, 2026-12-07: 8 hid a clean window
+  // with three clock times, 'Setup at 4:00pm. Event from 6:00pm to
+  // 10:00pm'); every number must still be a clock and there are 4 at most.
+  if ((w.match(/\d/g) || []).length > 12) return WINDOW_IN_APP;
+  const numbers = [...w.matchAll(/\d+(?:[:.]\d+)*/g)];
+  if (numbers.length > 4) return WINDOW_IN_APP;
+  for (const m of numbers) {
+    if (!windowClockShape(m[0], w.slice(m.index + m[0].length))) return WINDOW_IN_APP;
+  }
+  return w;
+}
+// The window in quotes when it is safe to print, WINDOW_IN_APP when it is
+// not, '' when there is none.
+function quotedWindow(text) {
+  const shown = bannerWindow(text);
+  return shown && shown !== WINDOW_IN_APP ? `"${shown}"` : shown;
+}
+
+// ── the site contact's first name (2026-12-07, field flow phase A) ───
+// A push may name the site contact ('Call Maria from HC Field') only
+// behind the SAME gate the phone uses before it shows a driver the
+// contact (hc-field-dropoff/lib/order-delivery-details.js,
+// confirmedDeliveryWindow and confirmedDeliveryContact): an owner or
+// email request that is confirmed, stamped and has a window; its date is
+// the order's own day; and a checked QuickBooks invoice, when there is
+// one, agrees on the date and the window. The worker's order reads do not
+// carry external_invoice_id, so every checked invoice counts as linked:
+// stricter than the phone, never looser. Never a phone number.
+function gateText(value) {
+  return typeof value === 'string' ? value.trim() : '';
+}
+function gateStamp(value) {
+  return !!gateText(value) && Number.isFinite(Date.parse(value));
+}
+function gateDay(value) {
+  const v = gateText(value);
+  return /^\d{4}-\d{2}-\d{2}$/.test(v) && Number.isFinite(Date.parse(v + 'T12:00:00Z'))
+    && new Date(v + 'T12:00:00Z').toISOString().slice(0, 10) === v;
+}
+function gateSameWindow(a, b) {
+  return a.toLowerCase().replace(/\s+/g, ' ') === b.toLowerCase().replace(/\s+/g, ' ');
+}
+// The confirmed same-day request, or null. Exported for the tests.
+export function confirmedSameDayRequest(order) {
+  const dr = requestOf(order);
+  if (!dr || !['email', 'owner'].includes(dr.source) || dr.status !== 'confirmed' || !gateStamp(dr.checked_at)) return null;
+  const window = gateText(dr.window);
+  if (!window) return null;
+  const scheduledDay = gateText(order.delivery_at_utc || order.event_start_at).slice(0, 10);
+  const requestedDay = gateText(dr.date);
+  if (!gateDay(scheduledDay) || !gateDay(requestedDay) || requestedDay !== scheduledDay) return null;
+  const inv = order.invoice_fulfillment && typeof order.invoice_fulfillment === 'object' && !Array.isArray(order.invoice_fulfillment)
+    ? order.invoice_fulfillment : null;
+  const invoiceId = inv ? gateText(inv.invoice_id) : '';
+  const linkedId = gateText(order.external_invoice_id);
+  const checkedInvoice = inv && inv.source === 'quickbooks' && inv.read_status === 'complete' && invoiceId
+    && gateStamp(inv.checked_at) && (!linkedId || linkedId === invoiceId);
+  if (checkedInvoice) {
+    const invoiceDay = gateText(inv.delivery_date);
+    if (invoiceDay && (!gateDay(invoiceDay) || invoiceDay !== scheduledDay)) return null;
+    const invoiceWindow = gateText(inv.delivery_window);
+    if (invoiceWindow && !gateSameWindow(window, invoiceWindow)) return null;
+  }
+  return dr;
+}
+// A title or a lead-in word before the name is skipped ('Dr. Sam Lee',
+// 'Call Maria'); a role word where the name should be means there is no
+// name to print ('the front desk', 'Security'), so the push says 'the
+// venue' instead (review nit, 2026-12-07).
+const CONTACT_LEAD_WORDS = /^(dr|mr|mrs|ms|miss|mx|prof|rev|capt|chef|sir|madam|the|a|an|call|ask|for|text|contact|attn|please|reach|ring)$/i;
+// Fourth review (2026-12-07): a role phrase that starts with its own
+// word ('Event manager Maria', 'Catering Manager', 'Wedding planner
+// Jess', 'Banquet captain Tom') is a role too, so the push says 'the
+// venue' instead of 'Call Event'.
+// Fifth review (2026-12-07): a field label or access word where the name
+// should be ('Cell 631-555-0144', 'Gate code 4417', 'POC Maria', 'Point
+// of contact Maria', 'Day-of contact Maria') is no name either, so the
+// crew are never told to 'Ask for Cell'.
+// Seventh review (2026-12-07): more phone labels ('Txt', 'SMS',
+// 'WhatsApp', 'Cellphone', 'Landline', 'Direct', 'Main' and the like).
+// Eighth review (2026-12-08): messaging apps and contact labels
+// ('FaceTime', 'Signal', 'Email', 'Work', 'Home', 'Alt', 'Emergency') and
+// the doorbell ('Ring the bell') are no name either.
+const CONTACT_ROLE_WORDS = /^(front|desk|reception|receptionist|security|concierge|manager|management|office|team|staff|venue|someone|anyone|whoever|lobby|host|coordinator|planner|doorman|onsite|on-site|site|tbd|tba|na|n\/a|none|unknown|event|events|catering|caterer|banquet|banquets|property|wedding|captain|director|supervisor|operations|ops|general|gm|sales|kitchen|bar|poc|point|day-of|dayof|gate|gates|door|doors|entry|entrance|pin|access|key|lock|number|no|name|ph|mob|ext|x|dial|enter|punch|box|wifi|fax|txt|sms|whatsapp|wa|cellphone|telephone|cel|iphone|landline|direct|main|hp|imessage|signal|telegram|facetime|viber|wechat|email|e-mail|mail|work|home|alt|alternate|other|emergency|primary|backup|nr|num|pager|hotline|bell|doorbell|line|personal|daytime|day|evening|night|weekend|weekday|cellular|extension|unit|apt|room|suite|owner|me|us|him|her|them|tbc|morning|mornings|afternoon|afternoons|weeknight|weeknights|evenings|nights|days|weekends|weekdays|mine|myself|self|you|pending|same|pw|pwd|pass|am|pm|a\.m\.?|p\.m\.?|morn|nite|nites|wknd|wknds|wkdy|wkdys|before|after|until|till|til|texts|calls|msg|vm|voicemail|loading|dock|docks|bay|parking|valet|garage|marketing|hotel|ballroom|shipping|receiving|guest|bellman|bellhop|maintenance|engineering|housekeeping)$/i;
+// Ninth review (2026-12-09): more labels and pronouns ('Line: 631...',
+// 'Call me at 631...', 'Extension 4417', 'Suite 200', 'Call her', 'TBC')
+// name nobody either.
+// Joining words between lead-in words and the name ('Call or text Maria',
+// 'Reach out to Ana') are skipped too (eighth review). Ninth review
+// (2026-12-09): only AFTER a lead-in word; a name that starts with one
+// ('To be confirmed', 'In charge: Jen', 'Or Cohen') names nobody, and a
+// bare '&', '/' or '-' is punctuation, always skipped.
+const CONTACT_JOIN_WORDS = /^(or|and|out|to|at|on|in|up|with|via|by|only)$/i;
+const CONTACT_JOIN_MARKS = /^[&\/-]+$/;
+// The contact's first name, digit-filtered like a lock-screen tag
+// (safeTagWord: no digit, no @, no $), or '' when the gate is closed or
+// the name is not a safe word. One word only, the first after any title or
+// lead-in word: a surname or a number typed after it is never printed.
+// Exported for the tests.
+export function confirmedContactFirstName(order) {
+  const dr = confirmedSameDayRequest(order);
+  if (!dr) return '';
+  // A slash splits words too ('Call/text Maria'; eighth review).
+  const words = gateText(dr.contact_name).split(/[\s/]+/)
+    .map((w) => w.replace(/^[("'#]+/, '').replace(/[.,;:!?)"'#]+$/, ''));
+  let first = '';
+  let led = false;
+  for (const w of words) {
+    if (!w || CONTACT_JOIN_MARKS.test(w)) continue;
+    if (CONTACT_LEAD_WORDS.test(w)) { led = true; continue; }
+    if (CONTACT_JOIN_WORDS.test(w)) { if (led) continue; break; }
+    first = w;
+    break;
+  }
+  if (CONTACT_ROLE_WORDS.test(first) || PLACE_ACCESS_WORDS.test(first) || placeHasAccessDetails(first)) return '';
+  // A single letter is a label ('C: 631-555-0199', 'M 917...'), not a name.
+  if (first.replace(/[^a-z]/gi, '').length < 2) return '';
+  return safeTagWord(first, 20);
+}
+// True when the request carries drop-off notes that are not blank. The
+// ONLY code that looks at the notes, and it answers yes or no: the text
+// never leaves this function, so no banner can print it. A null or blank
+// value counts as no notes (review nit, 2026-12-07), so the crew are never
+// sent to an empty box. Pinned byte for byte in test-banner-privacy.mjs.
+function hasDropoffNotes(request) {
+  if (!Object.prototype.hasOwnProperty.call(request, 'dropoff_notes')) return false;
+  const notes = request['dropoff_notes'];
+  return typeof notes === 'string' && notes.trim() !== '';
+}
+
 // ── the lock-screen card words (20 characters at most) ───────────────
+// The first SAFE word of the venue (safeTagWord: no digit, no @, no $),
+// so a street number or a code never becomes a tag (2026-12-07). A
+// street-type word, a compass letter or 'The' is skipped (fourth review,
+// 2026-12-07), so '52-11 111th St, Corona, NY' tags as 'Corona', not 'St'.
+const PLACE_TAG_SKIP = /^(?:st|street|ave|avenue|av|rd|road|blvd|boulevard|dr|drive|ln|lane|hwy|highway|pl|place|ct|court|pkwy|parkway|ter|terrace|tpke|turnpike|n|s|e|w|ne|nw|se|sw|the|of|and|at|to|up|on|in|by|via|a|an)$/i;
+function placeTagWord(word, max) {
+  const w = safeTagWord(word, max);
+  return w && !PLACE_TAG_SKIP.test(w) ? w : '';
+}
 function venueTag(venue) {
-  const word = collapseSpaces(venue).split(' ')[0] || '';
-  return word.slice(0, 8);
+  return collapseSpaces(venue).split(' ').map((w) => placeTagWord(w, 8)).find(Boolean) || '';
 }
 // One word that is safe on a lock screen: it has letters and is never an
 // email (@), money ($), or a phone or street number (any digit). Leading
 // and trailing punctuation is dropped so "Southampton," reads as a word.
 function safeTagWord(word, max) {
-  const w = String(word || '').replace(/^[("']+/, '').replace(/[.,;:!?)"']+$/, '');
+  // Folded first, so a fullwidth digit counts as a digit (fourth review).
+  const w = foldLookalikes(word || '').replace(/^[("']+/, '').replace(/[.,;:!?)"']+$/, '');
   if (!w || /[@$\d]/.test(w) || !/[a-z]/i.test(w)) return '';
   return w.slice(0, max);
 }
@@ -7474,17 +8032,19 @@ function safeTagWord(word, max) {
 // that has one: the order's venue, then its delivery notes, then the
 // plan's destination. Either half is dropped when it is unknown or
 // unsafe; null when neither survives. The widget prints this under the
-// journey bar, so it never carries an email, phone or dollar.
+// journey bar, so it never carries an email, phone or dollar. A source
+// that is the on-site location (the 038 venue mirror) is read as the
+// venue it replaced instead (tagPlace, 2026-12-07).
 // Name suffixes that make a poor lock-screen tag ("Jr", "LLC"): skipped so the
 // last REAL word of the name is the tag.
 const TAG_NAME_SUFFIX = /^(jr|sr|ii|iii|iv|llc|inc|ltd|co|corp)\.?$/i;
 export function cardJobTag(order, destAddress) {
-  const firstSafe = (text, max) => collapseSpaces(text).split(' ').map((w) => safeTagWord(w, max)).find(Boolean) || '';
+  const firstSafe = (text, max) => collapseSpaces(text).split(' ').map((w) => placeTagWord(w, max)).find(Boolean) || '';
   const name = collapseSpaces(order && order.client_name).split(' ').reverse()
     .filter((w) => !TAG_NAME_SUFFIX.test(w))
     .map((w) => safeTagWord(w, 12)).find(Boolean) || '';
   const venue = [order && order.venue, order && order.delivery_notes, destAddress]
-    .map((source) => firstSafe(source, 8)).find(Boolean) || '';
+    .map((source) => firstSafe(tagPlace(order, source), 8)).find(Boolean) || '';
   return [name, venue].filter(Boolean).join(' / ') || null;
 }
 // 'h:mm AM' in the market's zone with no suffix, for the card headline.
@@ -7493,31 +8053,67 @@ export function cardJobTag(order, destAddress) {
 function cardClockStr(ms, market) {
   return new Date(ms).toLocaleTimeString('en-US', { timeZone: marketZone(market), hour: 'numeric', minute: '2-digit' }).replace(/\s+/g, ' ');
 }
+// The same clock with no AM or PM, for the en route headline
+// 'ETA 1:48 | due 2:00' (2026-12-07): both times sit side by side, so
+// the hour alone is clear and the line stays short.
+function cardShortClock(ms, market) {
+  return cardClockStr(ms, market).replace(/\s*[AP]M$/i, '');
+}
+// Whole minutes late as the card prints them: '6m', '2h47m'.
+function cardLateLabel(mins) {
+  return mins < 60 ? `${mins}m` : `${Math.floor(mins / 60)}h${String(mins % 60).padStart(2, '0')}m`;
+}
+// The alarm's arrival time in ms, on the customer's clock: the earlier of
+// the time on file (arrive_at) and an undecided coordinator time
+// (alt_arrive_at, a crew time) with this row's cushion added back. It is
+// the same expression runDeparturePlanScan uses for its own arriveMs, so a
+// printed 'due' or 'needed' is always the time the alarm counted to. A
+// missing or invalid coordinator time is skipped; with no usable time on
+// file there is no alarm at all (the scan plans nothing then), so null. The
+// card's 'due', the running-late and ARRIVAL MISSED words, the card
+// follower and the heading rank all read this one clock (2026-12-07;
+// twelfth review, 2026-12-12: before, the coordinator time had no cushion
+// added, so a cushioned job with a pending time printed a time the alarm
+// never used). planBufferSeconds is 3600 when buffer_seconds is missing, so
+// a reader that forgets the column errs toward the later, cushioned clock.
+function alarmArriveMs(plan) {
+  const onFileMs = plan && plan.arrive_at ? new Date(plan.arrive_at).getTime() : NaN;
+  const altMs = plan && plan.alt_arrive_at ? new Date(plan.alt_arrive_at).getTime() : NaN;
+  if (!finite(onFileMs)) return null;
+  return finite(altMs) ? Math.min(onFileMs, altMs + planBufferSeconds(plan) * 1000) : onFileMs;
+}
 // The lock-screen card for one plan: the 20-character words every build
 // renders (status) plus the structured fields build 34 renders itself.
 //   stage        garage | enroute | arrived (stopped and ended are set by
 //                the shift scan and the END path, never by a plan)
 //   headline     the big line: "Leave by 10:55 AM", "LEAVE NOW", "Late 30m",
-//                "ETA 4:45 PM", "On site", "No pickup", "En route"
+//                "ETA 4:45 | due 3:30", "On site", "No pickup", "En route"
+//                (en route past the due time it is "Late 6m" again)
 //   jobTag       "Canelle / Pridwin", see cardJobTag
 //   leaveByISO   the planned leave-by instant; the phone counts down to it
 //   etaISO       the live ETA while en route, shown as a clock time
 //   lateMinutes  whole minutes past leave-by, only once the words say
-//                "Late" (the first ten minutes are "LEAVE NOW" on purpose)
+//                "Late" (the first ten minutes are "LEAVE NOW" on purpose);
+//                en route, whole minutes past the due time
 // status and headline come from ONE decision tree so they can never
 // disagree. Unknown fields are null and buildLiveActivityContentState
 // leaves them out of the push.
 export function departureCard({ plan, nowMs, movement, etaMs, market, order }) {
   const p = plan || {};
-  const tag = venueTag(p.venue || p.dest_address);
+  // With the order in hand, an on-site location mirror becomes the venue
+  // it replaced (tagPlace), and a venue-sourced destination is read from
+  // the order's current venue (never a stale stored location); without
+  // it, the digit filter in venueTag holds. The card reader leaves the
+  // place out entirely when the order read fails.
+  const place = order && p.dest_source === 'venue' ? collapseSpaces(order.venue) : (p.venue || p.dest_address);
+  const tag = venueTag(tagPlace(order, place));
   const withTag = (text) => (tag ? `${text} · ${tag}` : text).slice(0, 20);
   const leaveMs = p.leave_by_at ? new Date(p.leave_by_at).getTime() : null;
-  const arriveMs = p.arrive_at ? new Date(p.arrive_at).getTime() : null;
   const card = {
     status: '',
     stage: 'garage',
     headline: '',
-    jobTag: cardJobTag(order, p.venue || p.dest_address),
+    jobTag: cardJobTag(order, place),
     leaveByISO: finite(leaveMs) ? new Date(leaveMs).toISOString() : null,
     etaISO: null,
     lateMinutes: null,
@@ -7538,18 +8134,34 @@ export function departureCard({ plan, nowMs, movement, etaMs, market, order }) {
   }
   if (movement === 'departed') {
     card.stage = 'enroute';
+    // 'due' is the alarm's arrival time (alarmArriveMs): the earlier of
+    // the time on file and an undecided coordinator time (2026-12-07).
+    const dueMs = alarmArriveMs(p);
     if (finite(etaMs)) {
       // Floored to the minute like leaveByISO, so a second-level jitter in
       // eta_at cannot change the content-state fingerprint (no extra pushes).
       card.etaISO = new Date(Math.floor(etaMs / 60000) * 60000).toISOString();
-      card.headline = `ETA ${cardClockStr(etaMs, market)}`;
+    }
+    // Still driving after the due time: the big line says "Late 6m"
+    // (build 44 colors it red), counted from the due time.
+    const pastDue = finite(dueMs) ? Math.floor((nowMs - dueMs) / 60000) : 0;
+    if (pastDue >= 1) {
+      card.lateMinutes = pastDue;
+      card.headline = `Late ${cardLateLabel(pastDue)}`;
+      card.status = withTag(`Late ${cardLateLabel(pastDue)}`);
+      return card;
+    }
+    if (finite(etaMs)) {
+      card.headline = finite(dueMs)
+        ? `ETA ${cardShortClock(etaMs, market)} | due ${cardShortClock(dueMs, market)}`
+        : `ETA ${cardClockStr(etaMs, market)}`;
     } else {
       card.headline = 'En route';
     }
-    // The words only say ETA when it is later than the arrival time
-    // (that is the old builds' running-late signal); the headline
-    // always shows a known ETA because the new card has room for it.
-    card.status = finite(etaMs) && finite(arriveMs) && etaMs > arriveMs ? withTag(`ETA ${cardTimeStr(etaMs, market)}`) : 'Enroute';
+    // The words only say ETA when it is later than the due time (that is
+    // the old builds' running-late signal); the headline always shows a
+    // known ETA because the new card has room for it.
+    card.status = finite(etaMs) && finite(dueMs) && etaMs > dueMs ? withTag(`ETA ${cardTimeStr(etaMs, market)}`) : 'Enroute';
     return card;
   }
   if (!finite(leaveMs)) return card;
@@ -7565,7 +8177,7 @@ export function departureCard({ plan, nowMs, movement, etaMs, market, order }) {
     return card;
   }
   const mins = Math.floor(lateMin);
-  const late = mins < 60 ? `${mins}m` : `${Math.floor(mins / 60)}h${String(mins % 60).padStart(2, '0')}m`;
+  const late = cardLateLabel(mins);
   card.lateMinutes = mins;
   card.headline = `Late ${late}`;
   card.status = withTag(`Late ${late}`);
@@ -8184,12 +8796,57 @@ export function pushBodyByteCap(text, maxBytes) {
 }
 
 // ── the banner words ─────────────────────────────────────────────────
+// The customer's surname for a banner title: the last SAFE word of the
+// name (safeTagWord: no digit, no @, no $; a suffix like Jr or LLC
+// skipped), the same rule as the card's name half, so a phone typed into
+// the customer name never reaches a title (fourth review, 2026-12-07).
+// 'Unnamed' when nothing survives.
 function surname(name) {
-  const parts = collapseSpaces(name).split(' ');
-  return parts[parts.length - 1] || 'Unnamed';
+  // A name with no access details prints its last word as typed, digits
+  // included ('7-Eleven', '3M'), as before this release (sixth review,
+  // 2026-12-07); only a name that carries a phone, a code or an email is
+  // cut down to its last safe word.
+  if (!placeHasAccessDetails(name)) {
+    const plain = collapseSpaces(name).split(' ').reverse()
+      .filter((w) => !TAG_NAME_SUFFIX.test(w))
+      .map((w) => w.replace(/^[("']+/, '').replace(/[.,;:!?)"']+$/, ''))
+      .find((w) => /[a-z]/i.test(w));
+    if (plain) return plain.slice(0, 30);
+  }
+  return collapseSpaces(name).split(' ').reverse()
+    .filter((w) => !TAG_NAME_SUFFIX.test(w))
+    // A word that is itself an access detail ('gatecode', 'Callbox') is
+    // never the name (fifth review follow-up, 2026-12-07).
+    .map((w) => safeTagWord(w, 30)).find((w) => w && !placeHasAccessDetails(w)) || 'Unnamed';
 }
+// The customer name where a banner or an automatic Telegram text prints
+// it whole: the name itself, or, when a phone, a code, an email or a
+// year was typed into it (placeHasAccessDetails), its safe words in order
+// (fifth review, 2026-12-07: 'Smith Wedding 2026' prints 'Smith
+// Wedding', 'Maria Lopez (cell 631-555-0144)' prints 'Maria Lopez'). A
+// word with a digit, '@' or '$', or an access word (cell, phone, code,
+// or a glued one such as 'gatecode'), is dropped; '&' and '+' between
+// words are kept. When what is left still trips the check ('Key Box'
+// split over two words), only the surname (above). '' for no name, so
+// each caller keeps its own placeholder. Exported for the tests.
+export function bannerName(name) {
+  const n = collapseSpaces(name);
+  if (!n) return '';
+  if (!placeHasAccessDetails(n)) return n;
+  const kept = [];
+  for (const raw of n.split(' ')) {
+    if (/^[&+]$/.test(raw)) { if (kept.length) kept.push(raw); continue; }
+    const w = safeTagWord(raw, 40);
+    if (w && !PLACE_ACCESS_WORDS.test(w) && !placeHasAccessDetails(w) && !/^(ext|x)$/i.test(w)) kept.push(w);
+  }
+  while (kept.length && /^[&+]$/.test(kept[kept.length - 1])) kept.pop();
+  const safe = kept.join(' ');
+  return safe && !placeHasAccessDetails(safe) ? safe : surname(n);
+}
+// "Canelle / Pridwin" for banner titles. The venue word comes through
+// tagPlace and venueTag: never the on-site location, never a digit.
 function jobTag(order) {
-  const venueWord = venueTag(order && (order.venue || order.delivery_notes));
+  const venueWord = venueTag(tagPlace(order, order && order.venue) || tagPlace(order, order && order.delivery_notes));
   return venueWord ? `${surname(order.client_name)} / ${venueWord}` : surname(order && order.client_name);
 }
 function providerName(source) {
@@ -8252,7 +8909,9 @@ export function onShiftLine(ctx) {
 }
 function altLine(plan, ctx) {
   if (!plan.alt_arrive_at) return '';
-  const onFile = plan.window_text ? `on file ${plan.window_text}` : 'no clock time on file';
+  // The window only when it reads like a time (bannerWindow, 2026-12-07).
+  const shown = bannerWindow(plan.window_text);
+  const onFile = shown ? `on file ${shown}` : 'no clock time on file';
   const alarm = planAlarmMs(plan);
   return `\nUnconfirmed: crew time ${marketTimeStr(plan.alt_arrive_at, ctx.market)} from a coordinator email (${onFile}). This alarm uses ${marketTimeStr(Number.isFinite(alarm) ? new Date(alarm).toISOString() : plan.alt_arrive_at, ctx.market)}. Open Needs you to Accept or Keep.`;
 }
@@ -8263,7 +8922,8 @@ function tails(plan, ctx) {
   return text;
 }
 // Every departure banner. ctx: { stage, index, nowMs, market, onShift,
-// unreachable, ack, claim, etaMs, gpsSeenIso, multiStop, unsilencedByTimeChange }.
+// unreachable, ack, claim, boxesLeft, crewLeft, leftIso, etaMs, gpsSeenIso,
+// multiStop, unsilencedByTimeChange }.
 export function departureAlertTexts(plan, order, ctx) {
   const p = plan || {};
   const c = ctx || {};
@@ -8271,9 +8931,17 @@ export function departureAlertTexts(plan, order, ctx) {
   const tag = jobTag(order);
   const origin = p.origin_label || 'the garage';
   const originCap = origin === 'NJ garage' ? 'NJ garage' : origin;
+  // A clock-in origin ('where Lian clocked in') reads without 'the' (fifth
+  // review, 2026-12-07, for the boxes-left words; ninth review, 2026-12-09,
+  // for the late, moving and missed words too: they said 'Nobody has left
+  // the where Lian clocked in').
+  const theOrigin = /^where\b/i.test(originCap) ? originCap : `the ${originCap}`;
   const arrive = p.arrive_at ? marketTimeStr(p.arrive_at, market) : 'the delivery time';
   const leave = p.leave_by_at ? marketTimeStr(p.leave_by_at, market) : '';
-  const dest = p.dest_address || collapseSpaces(order && (order.venue || order.delivery_notes)) || 'the venue';
+  // Printed destination only (bannerPlace): the on-site location is never
+  // shown, its venue_before or 'the venue' is (2026-12-07). planPlace
+  // reads a venue-sourced destination from the order's current venue.
+  const dest = bannerPlace(order, planPlace(order, p) || collapseSpaces(order && (order.venue || order.delivery_notes))) || 'the venue';
   const mkt = marketTag(market);
   const shift = onShiftLine({ ...c, market });
   const mover = (c.onShift && c.onShift[0] && c.onShift[0].name) || 'The crew';
@@ -8292,36 +8960,66 @@ export function departureAlertTexts(plan, order, ctx) {
     case 'late': {
       title = `Late ${lateLabel(c.index)}: ${tag}`;
       const leavingNowMs = c.nowMs + (Number(p.drive_seconds) || 0) * 1000 + (p.has_ferry ? FERRY_QUEUE_SECONDS * 1000 : 0);
-      body = `Nobody has left the ${originCap}. Leaving now arrives ${marketTimeStr(leavingNowMs, market)} with traffic, needed ${arrive}. On shift (${mkt}): ${shift}.` + tails(p, { ...c, market });
+      body = `Nobody has left ${theOrigin}. Leaving now arrives ${marketTimeStr(leavingNowMs, market)} with traffic, needed ${arrive}. On shift (${mkt}): ${shift}.` + tails(p, { ...c, market });
       break;
     }
     case 'moving_no_pickup':
       title = `Moving, no pickup: ${tag}`;
-      body = `${mover} is moving but has not been seen at the ${originCap}, where the boxes are.`
+      body = `${mover} is moving but has not been seen at ${theOrigin}, where the boxes are.`
         + (finite(c.etaMs) ? ` ETA via the garage ${marketTimeStr(c.etaMs, market)}, needed ${arrive}.` : ` Needed ${arrive}.`)
         + ` If they have the boxes, they should tap 'Left the garage with the boxes' in My Day.`;
       break;
     case 'running_late': {
       title = `Running late: ${tag}`;
-      const arriveMs = p.arrive_at ? new Date(p.arrive_at).getTime() : c.etaMs;
-      body = `${mover} ETA ${marketTimeStr(c.etaMs, market)}, needed ${arrive} (${lateLabel((c.etaMs - arriveMs) / 60000)} late). Call the venue.`;
+      // 'due' is the alarm's arrival time (alarmArriveMs), the one the
+      // running-late check compared the ETA with. The contact's first name
+      // only behind the phone's confirmed same-day gate, never a number;
+      // otherwise the venue (2026-12-07).
+      const dueMs = alarmArriveMs(p);
+      const due = finite(dueMs) ? marketTimeStr(dueMs, market) : arrive;
+      const first = confirmedContactFirstName(order);
+      body = `ETA ${marketTimeStr(c.etaMs, market)}, due ${due}. Call ${first || 'the venue'} from HC Field.`;
       break;
     }
-    case 'missed':
+    case 'missed': {
       title = `ARRIVAL MISSED: ${tag}`;
+      // The time the alarm used (alarmArriveMs: the earlier of the time on
+      // file and a pending coordinator time), like running late's 'due'
+      // (an older bug, fixed in the sixth review, 2026-12-07).
+      const dueMs = alarmArriveMs(p);
+      const needed = finite(dueMs) ? marketTimeStr(dueMs, market) : arrive;
       if (c.claim) {
-        body = `${c.claim.name} said they left the garage at ${marketTimeStr(c.claim.atIso, market)}. It is ${marketTimeStr(c.nowMs, market)}, the coconuts were needed at ${arrive} at ${dest}, and no arrival has been seen`
+        body = `${c.claim.name} said they left the garage at ${marketTimeStr(c.claim.atIso, market)}. It is ${marketTimeStr(c.nowMs, market)}, the coconuts were needed at ${needed} at ${dest}, and no arrival has been seen`
+          + (c.gpsSeenIso ? ` (GPS ${marketTimeStr(c.gpsSeenIso, market)})` : ' (no GPS)') + '. Call the venue now.';
+      } else if (c.boxesLeft) {
+        // 'by' the first tick the departure was seen (alerts.left_garage_at,
+        // within five minutes of the real time); no time when that stamp is
+        // missing.
+        body = `The boxes left ${theOrigin}${c.leftIso ? ` by ${marketTimeStr(c.leftIso, market)}` : ''}. It is ${marketTimeStr(c.nowMs, market)}, the coconuts were needed at ${needed} at ${dest}, and no arrival has been seen`
+          + (c.gpsSeenIso ? ` (GPS ${marketTimeStr(c.gpsSeenIso, market)})` : ' (no GPS)') + '. Call the venue now.';
+      } else if (c.crewLeft) {
+        // Fifteenth review (2026-12-12): a crew moved away, but nothing says
+        // THESE boxes were on that van (two jobs open, a van that is not
+        // heading for this job, or no garage to tell the boxes' place by).
+        body = `A crew left ${theOrigin}, but nobody has confirmed these boxes were on that van. It is ${marketTimeStr(c.nowMs, market)}, the coconuts were needed at ${needed} at ${dest}, and no arrival has been seen`
           + (c.gpsSeenIso ? ` (GPS ${marketTimeStr(c.gpsSeenIso, market)})` : ' (no GPS)') + '. Call the venue now.';
       } else {
-        body = `It is ${marketTimeStr(c.nowMs, market)}. The coconuts were needed at ${arrive} at ${dest}, and nobody has left the ${originCap}. Call the venue now.`;
+        body = `It is ${marketTimeStr(c.nowMs, market)}. The coconuts were needed at ${needed} at ${dest}, and nobody has left ${theOrigin}. Call the venue now.`;
       }
       break;
+    }
     case 'cannot_plan': {
       title = `Cannot plan departure: ${surname(order && order.client_name)} (${weekdayDayLabel(p.plan_date)})`;
-      const w = p.window_text ? `"${p.window_text}"` : '';
+      // The window in quotes only when it reads like a time, else
+      // 'in HC Field' (bannerWindow, 2026-12-07).
+      const w = quotedWindow(p.window_text);
       if (p.state === 'needs_ampm') body = `Window ${w} has no AM or PM; set ${clockLabel(new Date(p.arrive_at).getUTCHours(), 0).replace(/ (AM|PM)$/, ' AM')} or the PM time in Needs you.`;
-      else if (p.state === 'no_time') body = w ? `Window reads ${w} and I cannot read a clock time from it. Fix it in Needs you.` : 'No delivery time on file. Set one in Needs you.';
-      else if (p.state === 'no_address') body = `Address "${p.dest_address || collapseSpaces(order && order.venue) || 'blank'}" is incomplete (no town or state); fix it on the invoice.`;
+      else if (p.state === 'no_time') {
+        body = !w ? 'No delivery time on file. Set one in Needs you.'
+          : w === WINDOW_IN_APP ? `Window ${w} has no clock time I can read. Fix it in Needs you.`
+          : `Window reads ${w} and I cannot read a clock time from it. Fix it in Needs you.`;
+      }
+      else if (p.state === 'no_address') body = `Address "${bannerPlace(order, planPlace(order, p) || collapseSpaces(order && order.venue)) || 'blank'}" is incomplete (no town or state); fix it on the invoice.`;
       else if (p.state === 'no_route') body = `${providerName(p.route_source)} routing failed (${p.route_error || 'unknown error'}). Leave-by unknown until it works.`;
       else if (p.state === 'no_origin') body = `No start point in ${mkt} yet; clock in there once.`;
       else body = 'Cannot plan this departure yet.';
@@ -8359,25 +9057,44 @@ export function dayBeforeLines(market, orders, plans, pendingProposals, unreadLi
   let plannedCount = 0;
   for (const o of jobs) {
     const p = planOf(o.id) || {};
-    const client = collapseSpaces(o.client_name) || 'Unnamed';
-    const dest = p.dest_address || collapseSpaces(o.delivery_notes || o.venue) || 'no address';
+    const client = bannerName(o.client_name) || 'Unnamed';
+    // Printed destination only: never the on-site location (bannerPlace),
+    // and a venue-sourced destination from the order's current venue
+    // (planPlace).
+    const dest = bannerPlace(o, planPlace(o, p) || collapseSpaces(o.delivery_notes || o.venue)) || 'no address';
     const qty = Number.isInteger(o.coconuts_qty) ? `${o.coconuts_qty} coconuts` : 'coconuts';
-    const w = p.window_text ? `"${p.window_text}"` : '';
+    // The window in quotes only when it reads like a time, else
+    // 'in HC Field' (bannerWindow, 2026-12-07).
+    const w = quotedWindow(p.window_text);
     if (p.state === 'planned' && p.leave_by_at) {
       plannedCount++;
       const arrive = marketTimeStr(p.arrive_at, market);
       const leave = marketTimeStr(p.leave_by_at, market);
       manage.push(`• ${client} · ${dest} · arrive ${arrive}${w ? ` (window ${w})` : ''} · leave ${p.origin_label || 'the garage'} by ${leave} (${breakdown(p, 'daybefore')}) · ${qty}: brand and box them TODAY (${todayWd})`);
       let crew = `• ${client} · ${dest} · arrive ${arrive} · leave ${p.origin_label || 'the garage'} by ${leave} (${breakdown(p, 'team')}) · ${qty}: brand and box them TODAY (${todayWd})`;
+      // A4 (2026-12-07): who to ask for, and a pointer to the drop-off
+      // notes, only behind the phone's confirmed same-day gate (the same
+      // gate that lets the app show them). The name is its first word,
+      // digit-filtered. The notes are never printed: hasDropoffNotes
+      // answers only yes or no, and the pointer waits for opts.notesPointer
+      // (the CREW_NOTES_POINTER switch, on once the HC Field build that
+      // shows the notes is on the crew's phones). Never a phone number.
+      const settled = confirmedSameDayRequest(o);
+      if (settled) {
+        const first = confirmedContactFirstName(o);
+        if (first) crew += ` · Ask for ${first}`;
+        if (opts.notesPointer === true && hasDropoffNotes(settled)) crew += ' · Drop-off notes in the app';
+      }
       if (p.alt_arrive_at) crew += ` · time not final (crew time ${marketTimeStr(p.alt_arrive_at, market)} from a coordinator email, Sidd is deciding); the alarm uses ${leave}`;
       team.push(crew);
     } else if (p.state === 'no_time') {
-      manage.push(w ? `• NO TIME ON FILE: ${client} · ${dest} · window reads ${w} and I cannot read a clock time from it. Fix it in Needs you.`
-        : `• NO TIME ON FILE: ${client} · ${dest} · no delivery time on file. Fix it in Needs you.`);
+      manage.push(!w ? `• NO TIME ON FILE: ${client} · ${dest} · no delivery time on file. Fix it in Needs you.`
+        : w === WINDOW_IN_APP ? `• NO TIME ON FILE: ${client} · ${dest} · window ${w} has no clock time I can read. Fix it in Needs you.`
+        : `• NO TIME ON FILE: ${client} · ${dest} · window reads ${w} and I cannot read a clock time from it. Fix it in Needs you.`);
     } else if (p.state === 'needs_ampm') {
       manage.push(`• AM OR PM? ${client} · ${dest} · window ${w} has no AM or PM, so no leave-by and no alerts until you settle it in Needs you.`);
     } else if (p.state === 'no_address') {
-      manage.push(`• NO ADDRESS: ${client} (venue: ${p.dest_address || collapseSpaces(o.venue) || 'blank'}, incomplete) · add the full shipping address on the invoice.`);
+      manage.push(`• NO ADDRESS: ${client} (venue: ${bannerPlace(o, planPlace(o, p) || collapseSpaces(o.venue)) || 'blank'}, incomplete) · add the full shipping address on the invoice.`);
     } else if (p.state === 'no_route') {
       manage.push(`• NO DRIVE TIME: ${client} · ${dest} · ${providerName(p.route_source)} routing failed (${p.route_error || 'unknown error'}). Leave-by unknown.`);
     } else if (p.state === 'no_origin') {
@@ -8387,10 +9104,10 @@ export function dayBeforeLines(market, orders, plans, pendingProposals, unreadLi
     }
   }
   for (const pr of pendingProposals || []) {
-    manage.push(`• UNDECIDED EMAIL about tomorrow: ${surname(pr.client_name)}, crew time ${pr.proposed_label} from a coordinator email, on file ${pr.on_file_window || 'no clock time'}. Tomorrow's alarm uses the earlier crew time until you decide (Needs you).`);
+    manage.push(`• UNDECIDED EMAIL about tomorrow: ${surname(pr.client_name)}, crew time ${pr.proposed_label} from a coordinator email, on file ${bannerWindow(pr.on_file_window) || 'no clock time'}. Tomorrow's alarm uses the earlier crew time until you decide (Needs you).`);
   }
   for (const u of unreadLinked || []) {
-    manage.push(`• UNREAD EMAIL about tomorrow: ${collapseSpaces(u.client_name) || 'a job'}, ${u.why || 'coordinator email, no arrival time found'}. Open it in Outlook.`);
+    manage.push(`• UNREAD EMAIL about tomorrow: ${bannerName(u.client_name) || 'a job'}, ${u.why || 'coordinator email, no arrival time found'}. Open it in Outlook.`);
   }
   if (plannedCount > 1) manage.push(`• ${plannedCount} stops in ${mkt} tomorrow: each leave-by assumes it is the only stop. Plan the order yourself.`);
   if (unreachable && unreachable.length) {
@@ -8668,8 +9385,19 @@ const NAG_STAGE_KEYS = ['heads_up', 'leave_now', 'late_10', 'late_30', 'late_60'
 function stageKey(stage, index) {
   return stage === 'late' ? 'late_' + index : stage;
 }
+// One formatter per zone, built once (twelfth review, 2026-12-12): the scan
+// asks for the day of every GPS point, per job and per shift, and building
+// a new Intl.DateTimeFormat each time cost about 0.5 ms a call (seconds a
+// tick on a busy day).
+const DAY_FORMATTERS = new Map();
 function dayInZone(ms, market) {
-  return new Intl.DateTimeFormat('en-CA', { timeZone: marketZone(market), year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(ms));
+  const zone = marketZone(market);
+  let fmt = DAY_FORMATTERS.get(zone);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat('en-CA', { timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit' });
+    DAY_FORMATTERS.set(zone, fmt);
+  }
+  return fmt.format(new Date(ms));
 }
 // Merge-upsert of the plan itself. The claim, pickup, silence and ack
 // fields are NEVER in this body: those are written only by the guarded
@@ -8703,6 +9431,21 @@ async function shiftTrail(env, shiftId, nowMs, cache) {
   cache.set(shiftId, trail);
   return trail;
 }
+// The newest point a shift ever sent (eighth review, 2026-12-08): the six
+// hour trail's newest when it has one, else ONE read with no time bound,
+// kept on the trail for the rest of the tick. null when the shift never
+// sent a point, undefined when that read failed. The departure stamp's
+// 'back at the garage' and 'another crew at the garage' tests and
+// ARRIVAL MISSED's GPS time use it, so a crew who clocked in at the garage
+// and then sat still somewhere else for six hours is no longer read as
+// standing at the garage.
+async function shiftLastPoint(env, shiftId, trail) {
+  if (trail.newest) return trail.newest;
+  if (Object.prototype.hasOwnProperty.call(trail, 'lastPoint')) return trail.lastPoint;
+  const pts = await fetchSb(env, 'shift_locations?select=at,lat,lng&shift_id=eq.' + encodeURIComponent(shiftId) + '&order=at.desc&limit=1');
+  trail.lastPoint = !pts ? undefined : (pts.length ? pts[0] : null);
+  return trail.lastPoint;
+}
 export async function runDeparturePlanScan(env) {
   const counts = { seen: 0, planned: 0, refreshed: 0, routeCalls: 0, noTime: 0, noAddress: 0, noRoute: 0, needsAmpm: 0, alerts: 0, noRecipients: 0, failed: 0 };
   try {
@@ -8717,7 +9460,13 @@ export async function runDeparturePlanScan(env) {
       '&delivery_at_utc=gte.' + todayEt + 'T00:00:00Z&delivery_at_utc=lt.' + dayAfter + 'T00:00:00Z' +
       '&order=delivery_at_utc.asc,id.asc&limit=200');
     if (!orders) return counts;
-    const existing = await fetchSb(env, 'order_departures?select=*&plan_date=gte.' + todayEt + '&plan_date=lte.' + dayAfter + '&limit=400') || [];
+    // A failed read of the plans stops this tick (eighth review,
+    // 2026-12-08), as a failed orders read does: with no plans every row
+    // would look new, an arrived job would be planned again and its late
+    // pushes would restart, and every departure stamp would be cleared.
+    // The next tick (5 minutes) reads again; the ladder's stamps catch up.
+    const existing = await fetchSb(env, 'order_departures?select=*&plan_date=gte.' + todayEt + '&plan_date=lte.' + dayAfter + '&limit=400');
+    if (!existing) { console.error('departure scan: order_departures read failed, skipping this tick'); counts.failed++; return counts; }
     const plans = new Map(existing.map((p) => [p.order_id, p]));
     // Undecided proposed times (042): the EARLIEST pending proposal per
     // order drives the alarm until the owner decides. A missing table
@@ -8732,8 +9481,13 @@ export async function runDeparturePlanScan(env) {
       if (!cur || new Date(pr.proposed_arrive_at).getTime() < new Date(cur.proposed_arrive_at).getTime()) altByOrder.set(pr.order_id, pr);
     }
     const since24 = new Date(nowMs - 24 * 3600000).toISOString();
-    const openShifts = (await fetchSb(env, 'shifts?select=id,worker_name,worker_email,market,clock_in_at,clock_in_lat,clock_in_lng&clock_out_at=is.null&clock_in_at=gte.' + since24 + '&order=clock_in_at.asc&limit=50') || [])
-      .filter((s) => !isAppReviewShift(s));
+    const openShiftsRead = await fetchSb(env, 'shifts?select=id,worker_name,worker_email,market,clock_in_at,clock_in_lat,clock_in_lng&clock_out_at=is.null&clock_in_at=gte.' + since24 + '&order=clock_in_at.asc&limit=50');
+    // A failed shifts read reads as nobody on shift, the same as the live
+    // version (the full ladder runs), but it is not evidence about the
+    // departure stamp: that tick neither clears nor writes it, and the
+    // stamp silences nothing (eighth review, 2026-12-08).
+    const shiftsUnread = !openShiftsRead;
+    const openShifts = (openShiftsRead || []).filter((s) => !isAppReviewShift(s));
     const lastShiftByMarket = new Map();
     const trails = new Map();
     const recipientsCache = new Map();
@@ -8741,6 +9495,10 @@ export async function runDeparturePlanScan(env) {
     const work = orders.map((o) => ({ o, plan: plans.get(o.id) || null })).filter(({ o }) => o.delivery_at_utc);
     work.sort((a, b) => String(a.o.delivery_at_utc).localeCompare(String(b.o.delivery_at_utc)));
     const plannedByMarketDay = new Map();
+    // The jobs this tick plans (eighth review): only they can be the job a
+    // van is heading to, so a stale row of a cancelled or moved order never
+    // blocks the next job's departure stamp.
+    const workIds = new Set(work.map(({ o }) => o.id));
     for (const { o, plan } of work) {
       counts.seen++;
       try {
@@ -8793,7 +9551,15 @@ export async function runDeparturePlanScan(env) {
         else if (!dest.usable) { row.state = 'no_address'; counts.noAddress++; }
         else if (origin.kind === 'none') { row.state = 'no_origin'; }
         else row.state = 'pending';
-        if (prev.state === 'closed' || prev.state === 'arrived') row.state = prev.state;
+        // Eleventh review (2026-12-09): an arrived or closed state is kept
+        // only on its own plan day (and only with an arrival on that day). A
+        // job whose date moved after it arrived plans fresh on its new day;
+        // before, it read as arrived all day with no LEAVE NOW, no late
+        // ladder and no ARRIVAL MISSED (also on the live version).
+        const prevArrivedIso = prev.alerts && typeof prev.alerts === 'object' ? prev.alerts.arrived_at : null;
+        const prevArrivedMs = prevArrivedIso ? new Date(prevArrivedIso).getTime() : NaN;
+        if ((prev.state === 'closed' || prev.state === 'arrived') && prev.plan_date === day
+          && (!prevArrivedIso || (finite(prevArrivedMs) && dayInZone(prevArrivedMs, market) === day))) row.state = prev.state;
         // The alarm runs on the EARLIER of the time on file and an undecided
         // coordinator time; the row's arrive_at stays the time on file.
         const onFileMs = row.arrive_at ? new Date(row.arrive_at).getTime() : null;
@@ -8854,30 +9620,317 @@ export async function runDeparturePlanScan(env) {
         const clockedInEmails = [];
         const garage = { lat: GARAGE_LAT, lng: GARAGE_LNG };
         const destPoint = finite(row.dest_lat) ? { lat: row.dest_lat, lng: row.dest_lng } : null;
+        // Fifth review (2026-12-07): a garage visit counts as THIS job's
+        // pickup only on the job's own day in its market. A prep-day visit
+        // (the crew at the garage the day before) no longer stamps
+        // tomorrow's row, and a stamp from an earlier day is ignored, so
+        // tomorrow's late ladder still runs.
+        const isPlanDay = dayInZone(nowMs, market) === day;
+        const onPlanDay = (iso) => {
+          const ms = iso ? new Date(iso).getTime() : NaN;
+          return finite(ms) && dayInZone(ms, market) === day;
+        };
+        // What each shift showed this tick, for the departure stamp below.
+        const shiftFacts = [];
         for (const s of marketShifts) {
           const trail = await shiftTrail(env, s.id, nowMs, trails);
           if (!trail.readOk) continue;
           const clockInPoint = finite(s.clock_in_lat) ? { lat: s.clock_in_lat, lng: s.clock_in_lng } : null;
           const newest = trail.newest || (clockInPoint ? { ...clockInPoint, at: s.clock_in_at } : null);
-          const state = movementState({ marketHasGarage, origin: { lat: origin.lat, lng: origin.lng }, dest: destPoint, clockInPoint, newestPoint: newest, recentPoints: trail.recent, nowMs, pickupSeenAt: prev.pickup_seen_at || null, pickupSource: prev.pickup_source || null, hasOpenShift: true });
+          // Sixth review (2026-12-07): only GPS points from the job's own
+          // day are evidence about THIS job's boxes. A prep shift left open
+          // overnight still carries last evening's garage visit in its six
+          // hour trail after midnight, and that visit is not today's pickup.
+          const evidence = trail.recent.filter((p) => p && onPlanDay(p.at));
+          // A shift clocked in on the job's own day (not one left open from
+          // the day before).
+          const ownDay = onPlanDay(s.clock_in_at);
+          const state = movementState({ marketHasGarage, origin: { lat: origin.lat, lng: origin.lng }, dest: destPoint, clockInPoint, newestPoint: newest, recentPoints: evidence, nowMs, pickupSeenAt: onPlanDay(prev.pickup_seen_at) ? prev.pickup_seen_at : null, pickupSource: prev.pickup_source || null, hasOpenShift: true });
           const staleMs = newest ? new Date(newest.at).getTime() : null;
           const entry = { name: s.worker_name, clockInAtIso: s.clock_in_at, atGarage: !!newest && distMeters(newest.lat, newest.lng, garage.lat, garage.lng) <= GARAGE_RADIUS_M };
           if (state === 'unknown' && finite(staleMs)) entry.gpsStaleSinceIso = new Date(staleMs).toISOString();
           if (state === 'departed' || state === 'moving_no_pickup') entry.movingSinceIso = newest ? newest.at : s.clock_in_at;
           onShift.push(entry);
           clockedInEmails.push(String(s.worker_email || '').toLowerCase());
-          // The strongest signal wins: arrived > departed > moving_no_pickup > at_origin > unknown > nobody.
-          const rank = { nobody: 0, unknown: 1, at_origin: 2, moving_no_pickup: 3, departed: 4, arrived: 5 };
-          if (rank[state] > rank[movement]) { movement = state; mover = s; }
-          // GPS pickup: stamp once, guarded on the column still being null.
-          if (marketHasGarage && !prev.pickup_seen_at && pickupSeenByGps(trail.recent, garage)) {
-            const stamped = await patchDeparture(env, o.id, 'pickup_seen_at=is.null', { pickup_seen_at: nowIso, pickup_source: 'gps', en_route_shift_id: s.id, updated_at: nowIso });
+          // 'Moving, no pickup' is about THIS job's boxes, so it counts only
+          // on the job's own day and only for a shift clocked in that day
+          // (sixth review follow-up, 2026-12-07). A crew away from the
+          // garage for six hours today is not moving without tomorrow's
+          // boxes, and a shift left open overnight is not on today's job
+          // until it reaches the garage. On the live version a garage visit
+          // stamped every upcoming job, so this never fired early there.
+          // The strongest reading wins, but it is picked AFTER the loop (the
+          // fifteenth review below): a shift's 'departed' counts for this job
+          // only when that shift can be carrying this job's boxes.
+          const counted = state === 'moving_no_pickup' && !(isPlanDay && ownDay) ? 'nobody' : state;
+          // GPS pickup: stamp once, guarded on the column still being null,
+          // and only on the job's own day (see isPlanDay above). A GPS stamp
+          // from another day (a prep-day visit stamped before this rule, or
+          // a job whose date moved) is ignored above and REPLACED here,
+          // guarded on that exact old value, so it never blocks today's
+          // pickup (fifth review follow-up, 2026-12-07). A crew tap
+          // ('claim') is never overwritten.
+          const stalePickup = !!prev.pickup_seen_at && !onPlanDay(prev.pickup_seen_at) && prev.pickup_source !== 'claim';
+          if (marketHasGarage && isPlanDay && (!prev.pickup_seen_at || stalePickup) && pickupSeenByGps(evidence, garage)) {
+            const guard = stalePickup ? 'pickup_seen_at=eq.' + encodeURIComponent(prev.pickup_seen_at) : 'pickup_seen_at=is.null';
+            const stamped = await patchDeparture(env, o.id, guard, { pickup_seen_at: nowIso, pickup_source: 'gps', en_route_shift_id: s.id, updated_at: nowIso });
             if (stamped) { prev.pickup_seen_at = stamped.pickup_seen_at; prev.pickup_source = 'gps'; }
           }
+          // The departure stamp's facts (sixth review, 2026-12-07). This
+          // shift SAW the boxes leave when it reads 'departed' today and its
+          // OWN trail today shows the garage (or the crew's tap today says
+          // they left with the boxes); in a market with no garage, when it
+          // reads 'departed' today on a shift clocked in today. It is back
+          // when its newest point is near the garage (the origin, with no
+          // garage), fresh or not: a phone that came back and went still
+          // sends nothing more.
+          const claimedToday = prev.pickup_source === 'claim' && onPlanDay(prev.pickup_seen_at);
+          const gpsGarage = marketHasGarage && pickupSeenByGps(evidence, garage);
+          // Eleventh review (2026-12-09): with no garage, the crew must have
+          // moved more than 800 m from ITS OWN clock-in spot. The market's
+          // origin is the first crew's clock-in, so a second crew who clocked
+          // in at home read 'departed' without moving and silenced the next
+          // job's whole ladder.
+          // Twelfth review (2026-12-12): and more than 800 m from the market's
+          // origin too (movedOffBothPoints), so a crew standing at the hub
+          // with the boxes, whatever its own clock-in was, has not left.
+          const movedOffClockIn = !!clockInPoint && !!trail.newest && movedOffBothPoints(trail.newest, clockInPoint, origin);
+          const leftSeen = isPlanDay && state === 'departed' && (marketHasGarage ? (gpsGarage || claimedToday) : (ownDay && movedOffClockIn));
+          // Which trip this is (ninth review, 2026-12-09): the shift plus
+          // the garage visit it left from (its newest point near the
+          // garage today), else the crew's tap, else (no garage) its
+          // clock-in. One trip vouches for ONE job (departureSpent below);
+          // a new garage visit is a new trip.
+          const visitIso = gpsGarage ? garageVisitIso(evidence, garage) : null;
+          const departId = !leftSeen ? null
+            : visitIso ? s.id + '|gps|' + visitIso
+            : marketHasGarage ? s.id + '|claim|' + new Date(prev.pickup_seen_at).toISOString()
+            : s.id + '|clockin|' + new Date(s.clock_in_at).toISOString();
+          // Where the shift really is (eighth review, 2026-12-08): its newest
+          // point ever (shiftLastPoint), and the clock-in spot only for a
+          // shift that never sent a point. 800 m is movementState's
+          // departed distance with no garage.
+          const lastPoint = await shiftLastPoint(env, s.id, trail);
+          const position = lastPoint || (lastPoint === null && clockInPoint ? { ...clockInPoint, at: s.clock_in_at } : null);
+          const nearOrigin = !!position && (marketHasGarage
+            ? distMeters(position.lat, position.lng, garage.lat, garage.lng) <= DEPART_RADIUS_M
+            : finite(origin.lat) && distMeters(position.lat, position.lng, origin.lat, origin.lng) <= 800);
+          const progress = tripProgress(position, marketHasGarage ? [garage] : [clockInPoint, origin], destPoint);
+          shiftFacts.push({
+            id: s.id, shift: s, state: counted, leftSeen, nearOrigin, departId, progress,
+            lastUnknown: lastPoint === undefined,
+            newestMs: position ? new Date(position.at).getTime() : NaN,
+            gpsMs: lastPoint ? new Date(lastPoint.at).getTime() : NaN,
+            gpsLat: lastPoint ? lastPoint.lat : NaN,
+            gpsLng: lastPoint ? lastPoint.lng : NaN,
+          });
         }
-        row.movement = movement;
-        if (mover && (movement === 'departed' || movement === 'moving_no_pickup')) row.en_route_shift_id = mover.id;
-        if (movement === 'departed' && finite(row.drive_seconds)) {
+        // Eighth review (2026-12-08): one departure vouches for ONE job, the
+        // one the van is heading to: the planned job in this market and day
+        // due first (by its alarm time, ties by order id). Every garage visit
+        // holds a pickup on every job of the day, so before this a van that
+        // left with job 1's boxes silenced job 2's whole garage ladder while
+        // job 2's boxes sat at the garage. A later job is stamped only once
+        // the earlier ones are no longer planned (arrived), when the van
+        // moves on from the stop. A van carrying two loads gets the garage
+        // nags for the second job while its phone is quiet, as on the live
+        // version: a nag too many, never a silent job.
+        // Ninth review (2026-12-09): ranked by LEAVE-BY, not by due time. A
+        // van leaves in leave-by order, so with two vans the job due later
+        // but with the longer drive leaves first, and ranking by due time
+        // put that van's departure on the other van's job (silent, its boxes
+        // at the garage). A job another shift's trip already vouches for (a
+        // live stamp) is skipped, so a second van's trip is ranked among the
+        // jobs still at the garage. Ties by due time, then order id.
+        // headingFor(shift) asks: is this the job that shift's trip is for?
+        const rankOf = (p, leaveIso, alarmMs) => {
+          const l = leaveIso ? new Date(leaveIso).getTime() : NaN;
+          return [finite(l) ? l : (finite(alarmMs) ? alarmMs : Infinity), finite(alarmMs) ? alarmMs : Infinity, String(p)];
+        };
+        const before = (a, b) => a[0] < b[0] || (a[0] === b[0] && (a[1] < b[1] || (a[1] === b[1] && a[2] < b[2])));
+        const myRank = rankOf(o.id, row.leave_by_at, arriveMs);
+        const vouchedByOther = (p, shiftId) => {
+          const a = p.alerts && typeof p.alerts === 'object' ? p.alerts : {};
+          return !!a.left_garage_at && onPlanDay(a.left_garage_at) && a.left_garage_shift !== shiftId;
+        };
+        const headingFor = (shiftId) => ![...plans.values()].some((p) => p && p.order_id !== o.id && workIds.has(p.order_id) && p.state === 'planned'
+          && marketKey(p.market) === market && p.plan_date === day && !vouchedByOther(p, shiftId)
+          && before(rankOf(p.order_id, p.leave_by_at, alarmArriveMs(p)), myRank));
+        // One trip vouches for ONE job, for good (ninth review): a trip id
+        // already on another job of this market and day (a live stamp, one
+        // cleared since, or one on a job that has arrived) never stamps this
+        // one. So a time change or a coordinator time that reorders the jobs
+        // while the van is out only clears the stamp (the safe side) and
+        // never moves it to a job whose boxes are at the garage, and a van
+        // parked at, or driving on from, stop 1 never vouches for job 2 with
+        // the trip that carried job 1. A new garage visit is a new trip.
+        // A trip id reads shift|kind|time. The same trip is the same shift
+        // with a time no more than 15 minutes newer (a crew tap a little
+        // before the GPS saw the van leave), or ANOTHER shift whose time is
+        // within 15 minutes: two phones in one van (driver and helper) leave
+        // the garage together, and before this a helper's phone vouched for
+        // job 2 on the very tick the driver's vouched for job 1. Two vans
+        // that leave within 15 minutes of each other read as one trip too,
+        // so the second van's job keeps its garage ladder while its phone
+        // is quiet (the safe side).
+        const tripOf = (dep) => {
+          const parts = typeof dep === 'string' ? dep.split('|') : [];
+          const ms = parts.length >= 3 ? new Date(parts[parts.length - 1]).getTime() : NaN;
+          return finite(ms) ? { shift: parts.slice(0, -2).join('|'), ms } : null;
+        };
+        const departureSpent = (dep) => {
+          const mine = tripOf(dep);
+          return !!mine && [...plans.values()].some((p) => {
+            if (!p || p.order_id === o.id || marketKey(p.market) !== market || p.plan_date !== day || !p.alerts || typeof p.alerts !== 'object') return false;
+            const other = tripOf(p.alerts.left_garage_dep);
+            if (!other) return false;
+            return other.shift === mine.shift ? mine.ms <= other.ms + DEPARTURE_SAME_TRIP_MS : Math.abs(mine.ms - other.ms) <= DEPARTURE_SAME_TRIP_MS;
+          });
+        };
+        // Ninth review (2026-12-09): and the van really moved on. Once an
+        // earlier job of the day has arrived, a shift vouches for this job
+        // only after a GPS point of its own that is newer than the latest
+        // arrival stamp and more than 800 m from every arrived stop. A crew
+        // parked at stop 1 read 'departed' for job 2 (pickup held, away from
+        // the garage), so job 2 was stamped there and its whole garage
+        // ladder went silent once the parked phone went quiet. An arrived
+        // row with no stamp (older rows, a failed stamp write) still counts
+        // by its place.
+        // Eleventh review (2026-12-09): a stop reached today counts even
+        // after its job left the orders read (marked Fulfilled or Completed
+        // in HC App), so a van still parked there has not moved on.
+        const reachedStops = [...plans.values()].filter((p) => p && p.order_id !== o.id && p.state === 'arrived'
+          && marketKey(p.market) === market && p.plan_date === day);
+        let reachedSinceMs = -Infinity;
+        for (const p of reachedStops) {
+          const a = p.alerts && typeof p.alerts === 'object' ? p.alerts : {};
+          const ms = a.arrived_at ? new Date(a.arrived_at).getTime() : NaN;
+          if (finite(ms) && ms > reachedSinceMs) reachedSinceMs = ms;
+        }
+        const movedOn = (f) => !reachedStops.length || (!!f && finite(f.gpsMs) && f.gpsMs > reachedSinceMs && finite(f.gpsLat) && finite(f.gpsLng)
+          && reachedStops.every((p) => !finite(p.dest_lat) || !finite(p.dest_lng) || distMeters(f.gpsLat, f.gpsLng, p.dest_lat, p.dest_lng) > 800));
+        // Tenth review (2026-12-09): a GPS-only departure (the GPS saw a van
+        // leave the garage, or with no garage a crew moved off from where
+        // they clocked in) cannot tell WHOSE boxes left while another job of
+        // this market and day is still open. Two phones in one van read as
+        // two trips when their last garage points were more than 15 minutes
+        // apart, a van leaving early with a later job's boxes was put on the
+        // earlier job, and a trip the GPS never wrote on job 1 (a quiet phone
+        // on the way out) looked new once job 1 arrived. Each time a late
+        // job went silent while its boxes sat at the garage. So a GPS-only
+        // trip vouches for this job only when (1) every other job of this
+        // market and day has arrived (a job with no plan row yet, or one that
+        // cannot be planned, is still open) and (2) the trip's own garage
+        // visit (or clock-in) is newer than the arrival of every job of the
+        // day already reached (a reached job with no arrival time blocks it).
+        // The crew's own 'Left the garage' tap on THIS job is no guess and is
+        // not limited. The cost, the safe side and the live version's
+        // behavior: while two or more jobs of a day are open, the garage nags
+        // run whenever the van's phone is quiet.
+        // Twelfth review (2026-12-12): a plan row of this market and day that
+        // is still open counts too, even when its order left this tick's
+        // read (marked Fulfilled or cancelled in HC App before an arrival was
+        // seen, or a venue more than 300 m from its geocode). Before, such a
+        // row blocked nothing, so the van that was driving to it vouched for
+        // the next job on the very tick the first one left the read, and the
+        // next job's whole ladder went silent while its boxes sat at the
+        // garage. The cost is the safe side: while a stale open row exists
+        // for the day, a GPS departure stamps nothing and the garage nags run
+        // whenever the van's phone is quiet (a crew's own 'Left the garage'
+        // tap on the job is still taken at its word).
+        const otherOpenJob = work.some(({ o: other }) => other.id !== o.id && marketKey(other.market) === market
+          && String(other.delivery_at_utc).slice(0, 10) === day && !['arrived', 'closed'].includes((plans.get(other.id) || {}).state))
+          || [...plans.values()].some((p) => p && p.order_id !== o.id && !workIds.has(p.order_id) && marketKey(p.market) === market
+            && p.plan_date === day && !['arrived', 'closed'].includes(p.state));
+        const doneToday = work.filter(({ o: other }) => other.id !== o.id && marketKey(other.market) === market
+          && String(other.delivery_at_utc).slice(0, 10) === day && ['arrived', 'closed'].includes((plans.get(other.id) || {}).state));
+        // Eleventh review (2026-12-09): the jobs already done today are also
+        // read from the plans, not only from this tick's orders. A job the
+        // owner marks Fulfilled or Completed after it arrived leaves the
+        // orders read but keeps its plan row; before, the trip that carried
+        // it then counted as fresh and stamped the next job while the van was
+        // parked at the stop. An arrival time counts only on the plan day.
+        // A job whose date moved after it arrived counts too, by the arrival
+        // kept in arrived_prev_at.
+        const arrivalOnDay = (p) => {
+          const a = p && p.alerts && typeof p.alerts === 'object' ? p.alerts : {};
+          const times = [a.arrived_at, a.arrived_prev_at].filter((x) => typeof x === 'string' && x && onPlanDay(x)).map((x) => new Date(x).getTime());
+          return times.length ? Math.max(...times) : NaN;
+        };
+        const doneRows = [...plans.values()].filter((p) => p && p.order_id !== o.id && marketKey(p.market) === market
+          && ((p.plan_date === day && ['arrived', 'closed'].includes(p.state)) || finite(arrivalOnDay(p))));
+        const freshTrip = (dep) => {
+          const trip = tripOf(dep);
+          return !!trip && [...doneToday.map(({ o: other }) => plans.get(other.id) || {}), ...doneRows].every((p) => {
+            const ms = arrivalOnDay(p);
+            return finite(ms) && trip.ms > ms;
+          });
+        };
+        const jobClaimedToday = prev.pickup_source === 'claim' && onPlanDay(prev.pickup_seen_at);
+        const tripMayVouch = (dep) => jobClaimedToday || (!otherOpenJob && freshTrip(dep));
+        // Fifteenth review (2026-12-12): this job's movement. The strongest
+        // reading across the shifts wins (arrived > departed > moving_no_pickup
+        // > at_origin > unknown > nobody). A shift that reads 'departed' (away
+        // from the garage with a pickup held, and every garage visit holds a
+        // pickup on every job of the day) counts as departed for THIS job
+        // unless ANOTHER crew was last seen at the garage (fresh or not: the
+        // boxes of this job may well be with that crew) and this shift cannot
+        // be carrying this job. It can be when the crew tapped 'Left the
+        // garage' on this job, or when this is the job that shift's trip is
+        // heading for (headingFor), the van has moved on from every stop
+        // already reached, and its trip is neither spent on another job nor
+        // older than an arrival of the day (freshTrip): the stamp's own rules.
+        // Otherwise it reads 'at_origin' for this job. Before, the van that
+        // carried job 1 and sat at stop 1 with a live phone read 'departed' for
+        // job 2 too while a second crew sat at the garage with job 2's boxes: job
+        // 2's whole garage ladder went silent, its ETA was the other van's, and
+        // ARRIVAL MISSED said the boxes left. A lone van, or a day with no crew
+        // at the garage, reads as before (a van carrying two loads is not
+        // nagged for the second one while its phone is live). A shift with no
+        // trip id (no garage visit of its own in the six hour trail) is on its
+        // way to this job only while no job of the day has been reached.
+        const noJobDone = !doneToday.length && !doneRows.length;
+        const onItsWayHere = (f) => headingFor(f.id) && movedOn(f)
+          && (f.departId ? (!departureSpent(f.departId) && freshTrip(f.departId)) : noJobDone);
+        const carriesThisJob = (f) => jobClaimedToday || !shiftFacts.some((g) => g.id !== f.id && g.nearOrigin) || onItsWayHere(f);
+        // The strongest signal wins: arrived > departed > moving_no_pickup > at_origin > unknown > nobody.
+        const rank = { nobody: 0, unknown: 1, at_origin: 2, moving_no_pickup: 3, departed: 4, arrived: 5 };
+        let moverFact = null;
+        for (const f of shiftFacts) {
+          const counted = f.state === 'departed' && !carriesThisJob(f) ? 'at_origin' : f.state;
+          // Of two departed shifts the one on its way to this job speaks (its
+          // position makes the ETA, its trip the 'boxes left' words), not a
+          // van parked at an earlier stop.
+          const better = rank[counted] > rank[movement]
+            || (counted === 'departed' && movement === 'departed' && !!moverFact && !onItsWayHere(moverFact) && onItsWayHere(f));
+          if (better) { movement = counted; mover = f.shift; moverFact = f; }
+        }
+        // Whether a departed reading speaks for THIS job's boxes (ARRIVAL MISSED
+        // says 'the boxes left' only then): the crew's own tap on this job, or
+        // a trip that passes the stamp's one-job rule (tripMayVouch: no other
+        // job of the day open, trip newer than every arrival). With two jobs
+        // open a GPS-only departure cannot say whose boxes left.
+        const movementVouched = movement === 'departed' && !!moverFact && (jobClaimedToday || (!!moverFact.departId && tripMayVouch(moverFact.departId)));
+        // An arrived job is finished (A3, 2026-12-07): its movement stays
+        // 'arrived' and it gets no ETA, so a crew driving on to the next job
+        // never turn it back into an en route card with an ETA to it. Its
+        // route is never refreshed either (the refresh above runs only for
+        // pending and planned rows, and refreshDue says no for arrived).
+        const frozenArrived = row.state === 'arrived';
+        row.movement = frozenArrived ? 'arrived' : movement;
+        // A tick that read no shift at all (the open shifts read failed, or
+        // every shift's GPS read did) is no evidence: the saved row keeps
+        // what the last tick saw, so the lock-screen card does not flip to a
+        // garage Late count for one tick (ninth review nit, 2026-12-09). The
+        // ladder below still reads this tick's 'nobody' (by design, a shift
+        // that could not be read could be at the garage).
+        const noShiftEvidence = !frozenArrived && movement === 'nobody' && (shiftsUnread || shiftFacts.length < marketShifts.length);
+        if (noShiftEvidence && prev.plan_date === day && ['unknown', 'departed', 'at_origin', 'moving_no_pickup'].includes(prev.movement)) {
+          row.movement = prev.movement;
+          if (prev.movement === 'departed' && prev.eta_at) row.eta_at = prev.eta_at;
+        }
+        if (!frozenArrived && mover && (movement === 'departed' || movement === 'moving_no_pickup')) row.en_route_shift_id = mover.id;
+        if (!frozenArrived && movement === 'departed' && finite(row.drive_seconds)) {
           // ETA from where the mover is now, using the stored drive time
           // scaled by the straight-line share of the trip that is left.
           const trail = trails.get(mover.id);
@@ -8888,9 +9941,16 @@ export async function runDeparturePlanScan(env) {
             row.eta_at = new Date(etaMs).toISOString();
           }
         }
-        if (movement === 'arrived' && row.state === 'planned') row.state = 'arrived';
+        // The flip to arrived is stamped in alerts.arrived_at below (A3).
+        // Only on the job's own day (eleventh review): a crew at today's stop
+        // never marks tomorrow's job at the same venue as arrived.
+        const flippedToArrived = movement === 'arrived' && row.state === 'planned' && isPlanDay;
+        if (flippedToArrived) row.state = 'arrived';
         const saved = await upsertDeparturePlan(env, row);
         if (!saved) { counts.failed++; continue; }
+        // This tick's plan for the job, so a later job in the loop sees it
+        // when it asks which job the van is heading to (eighth review).
+        plans.set(o.id, { ...prev, ...saved });
         if (row.state === 'planned') counts.planned++;
         const mdKey = market + '|' + day;
         plannedByMarketDay.set(mdKey, (plannedByMarketDay.get(mdKey) || 0) + (row.state === 'planned' ? 1 : 0));
@@ -8899,6 +9959,24 @@ export async function runDeparturePlanScan(env) {
         let unsilencedByTimeChange = false;
         if (arriveChanged) {
           const reset = { unsilenced_note: !!saved.silenced_at };
+          // The arrival stamp is a fact, not a nag: a new time keeps it (A3),
+          // while it is still on the job's day (a new date drops it, like
+          // the departure stamp; eleventh review). A dropped arrival is kept
+          // as arrived_prev_at, read only by the trip rule below: the van
+          // that carried this job's boxes today did reach its stop, so that
+          // trip still cannot vouch for another job of the old day.
+          if (alerts.arrived_at && onPlanDay(alerts.arrived_at)) reset.arrived_at = alerts.arrived_at;
+          const prevArrival = alerts.arrived_at && !onPlanDay(alerts.arrived_at) ? alerts.arrived_at : alerts.arrived_prev_at;
+          if (typeof prevArrival === 'string' && prevArrival) reset.arrived_prev_at = prevArrival;
+          // So is the departure stamp, while it is still on the job's day
+          // (a new date drops it; fifth review, 2026-12-07).
+          if (alerts.left_garage_at && onPlanDay(alerts.left_garage_at)) {
+            reset.left_garage_at = alerts.left_garage_at;
+            if (alerts.left_garage_shift) reset.left_garage_shift = alerts.left_garage_shift;
+          }
+          // So is the trip id (ninth review): the trip stays spent on this
+          // job through a new time on the same day.
+          if (typeof alerts.left_garage_dep === 'string' && onPlanDay(alerts.left_garage_dep.split('|').pop())) reset.left_garage_dep = alerts.left_garage_dep;
           const after = await patchDeparture(env, o.id, null, { alerts: reset, silenced_at: null, silenced_by: null, updated_at: nowIso });
           if (after) { alerts = after.alerts || reset; saved.silenced_at = null; }
           unsilencedByTimeChange = !!reset.unsilenced_note;
@@ -8909,10 +9987,99 @@ export async function runDeparturePlanScan(env) {
           // "Late 10" again. The silence, if any, is kept.
           const carried = {};
           for (const key of Object.keys(alerts)) {
-            if (/^late_\d+$/.test(key) || key === 'leave_now' || key === 'heads_up' || key === 'moving_no_pickup') carried[key] = alerts[key];
+            if (/^late_\d+$/.test(key) || key === 'leave_now' || key === 'heads_up' || key === 'moving_no_pickup' || key === 'arrived_at' || key === 'arrived_prev_at' || key === 'left_garage_at' || key === 'left_garage_shift' || key === 'left_garage_dep') carried[key] = alerts[key];
           }
           const after = await patchDeparture(env, o.id, null, { alerts: carried, updated_at: nowIso });
           if (after) alerts = after.alerts || carried;
+        }
+        // The lock-screen card shows a just-arrived job as On site for 30
+        // minutes from this stamp, then follows the next job (A3,
+        // 2026-12-07). Stamped once, in the existing alerts jsonb (no schema
+        // change), guarded on the key still being null; the resets above
+        // keep it. Written on the tick the state flips to arrived, and again
+        // on a later tick while the crew's GPS is still at the stop when
+        // that write failed (review nit, 2026-12-07). A row with no stamp
+        // whose crew have left (one that arrived before this rule, or a
+        // write that failed until they drove off) is simply never shown again.
+        if (row.state === 'arrived' && !alerts.arrived_at && (flippedToArrived || movement === 'arrived')) {
+          const after = await patchDeparture(env, o.id, 'alerts->>arrived_at=is.null', { alerts: { ...alerts, arrived_at: nowIso }, updated_at: nowIso });
+          if (after) alerts = after.alerts || alerts;
+          // This tick's arrival, for a later job's moved-on rule below in
+          // this same tick (ninth review); kept even when the write failed,
+          // the safe side.
+          plans.set(o.id, { ...plans.get(o.id), alerts: { ...alerts, arrived_at: alerts.arrived_at || nowIso } });
+        }
+        // The departure stamp (fifth and sixth reviews, 2026-12-07):
+        // alerts.left_garage_at says the GPS SAW the boxes leave today, and
+        // alerts.left_garage_shift which shift carried them. boxesOnVan
+        // reads it, and ARRIVAL MISSED prints its time. A garage visit alone
+        // (pickup_seen_at, usually the clock-in) is not a departure: a phone
+        // sitting still at the garage sends no points, and treating that as
+        // 'on the van' silenced the whole late ladder. The stamp counts only
+        // while it is still true, so it is CLEARED when the shift that
+        // carried the boxes is seen back at the garage after it (a lunch
+        // run, a return for the next load), when it is from another day, or
+        // when no pickup is held any more (the owner's Undo). Otherwise it
+        // is stamped once, guarded on the key still being null, the first
+        // tick a shift SAW the boxes leave (shiftFacts above). Clear wins
+        // over stamp, and a clear whose write fails still counts for this
+        // tick: the safe side is a nag too many, never a silent late job.
+        // Seventh review (2026-12-07): the stamp also clears when its shift
+        // is no longer on shift (clocked out at the venue or on the road:
+        // the van is no longer tracked, and a later job's boxes may still be
+        // at the garage), when it names no shift, and when ANY other crew
+        // on shift was last seen at the garage, fresh or not (the shift that
+        // drove off may be a helper on a lunch run or an errand while the
+        // driver is still loading, and a still phone sends no points). Those
+        // cases get the full garage ladder, as on the live version.
+        let unreadShift = false;
+        if (row.state === 'planned') {
+          const leftAt = alerts.left_garage_at || null;
+          const holder = alerts.left_garage_shift || null;
+          const leftMs = leftAt ? new Date(leftAt).getTime() : NaN;
+          const pickupHeld = !marketHasGarage || onPlanDay(prev.pickup_seen_at) || prev.pickup_source === 'claim';
+          const holderOnShift = !!holder && marketShifts.some((s) => s.id === holder);
+          const back = finite(leftMs) && shiftFacts.some((f) => f.id === holder && f.nearOrigin && finite(f.newestMs) && f.newestMs > leftMs);
+          const otherAtGarage = shiftFacts.some((f) => f.id !== holder && f.nearOrigin);
+          // The holder is still at (or back at) a stop the van already
+          // reached (ninth review). An unread holder proves nothing either
+          // way: its stamp is kept but counts for nothing this tick.
+          const holderFact = shiftFacts.find((f) => f.id === holder);
+          const holderStayed = !!holderFact && !holderFact.lastUnknown && !movedOn(holderFact);
+          // Twelfth review (2026-12-12): the stamp expires (departureStampActive:
+          // the stamp's time plus the drive, the ferry allowance and half an
+          // hour). An errand's stamp used to stand all day.
+          const stampExpired = !!leftAt && !departureStampActive({ alerts: { left_garage_at: leftAt }, drive_seconds: row.drive_seconds, has_ferry: row.has_ferry, leave_by_at: row.leave_by_at }, nowMs);
+          const leaveByStampMs = row.leave_by_at ? new Date(row.leave_by_at).getTime() : NaN;
+          const stampTooEarly = finite(leaveByStampMs) && nowMs < leaveByStampMs - DEPARTURE_EARLIEST_MS;
+          // A shift whose GPS read failed this tick could be at the garage:
+          // the stamp is kept but does not count for this tick's ladder. The
+          // same for a failed shifts read or a failed last-point read
+          // (eighth review): nothing is cleared or written on such a tick.
+          unreadShift = shiftsUnread || shiftFacts.length < marketShifts.length || shiftFacts.some((f) => f.lastUnknown);
+          if (shiftsUnread) {
+            // No evidence either way this tick.
+          } else if (leftAt && (back || stampExpired || !holderOnShift || otherAtGarage || !onPlanDay(leftAt) || !pickupHeld || !headingFor(holder) || holderStayed || !tripMayVouch(alerts.left_garage_dep))) {
+            // The trip id stays on the row (ninth review): that trip is
+            // spent on this job, so the clear never frees it for another.
+            const kept = { ...alerts };
+            delete kept.left_garage_at;
+            delete kept.left_garage_shift;
+            const after = await patchDeparture(env, o.id, null, { alerts: kept, updated_at: nowIso });
+            alerts = (after && after.alerts) || kept;
+          } else if (!leftAt && isPlanDay && pickupHeld && !otherAtGarage && !stampTooEarly) {
+            // Not while any crew is near the garage: the next tick would
+            // only clear it again (otherAtGarage above), one write a tick.
+            // It must also show progress toward the job (tripProgress), or a
+            // short errand with a quiet phone would stand for the trip.
+            const leaver = shiftFacts.find((f) => f.leftSeen && f.progress && f.departId && movedOn(f) && !departureSpent(f.departId) && headingFor(f.id) && tripMayVouch(f.departId));
+            if (leaver) {
+              const after = await patchDeparture(env, o.id, 'alerts->>left_garage_at=is.null', { alerts: { ...alerts, left_garage_at: nowIso, left_garage_shift: leaver.id, left_garage_dep: leaver.departId }, updated_at: nowIso });
+              if (after) alerts = after.alerts || alerts;
+            }
+          }
+          // Later jobs in this tick see this job's stamp as it is now.
+          plans.set(o.id, { ...plans.get(o.id), alerts });
         }
         // The crew's tap echo, once per tap.
         if (saved.ack_at && (!alerts.ack || alerts.ack.at !== saved.ack_at)) {
@@ -8943,7 +10110,44 @@ export async function runDeparturePlanScan(env) {
         // Which banner, if any.
         const claimed = saved.pickup_source === 'claim';
         const etaMs = row.eta_at ? new Date(row.eta_at).getTime() : null;
-        const stage = alertStage({ nowMs, leaveByMs: new Date(row.leave_by_at).getTime(), arriveAtMs: arriveMs, movement, etaMs, alerts, silenced: !!saved.silenced_at, claimed });
+        // The GPS saw the boxes leave today (alerts.left_garage_at) and has
+        // since gone quiet while that crew is still on shift and nobody else
+        // was last seen at the garage (an iPhone parked at an earlier stop
+        // sends no points): the boxes are on the van, so no
+        // garage late ladder ('Nobody has left the garage'); only running
+        // late and missed (boxesOnVan; fourth and fifth reviews, 2026-12-07).
+        // A garage visit with no departure seen keeps the full ladder, and so
+        // does a tick on which a shift's GPS could not be read (seventh
+        // review: that shift could be at the garage).
+        const stampRow = { movement, alerts, drive_seconds: row.drive_seconds, has_ferry: row.has_ferry, leave_by_at: row.leave_by_at };
+        const boxesMovement = boxesOnVan(stampRow, nowMs) ? 'departed' : movement;
+        const alertMovement = (movement === 'departed' || (!unreadShift && boxesMovement === 'departed')) ? 'departed' : movement;
+        // Only a live stamp speaks for the boxes (twelfth review): an expired
+        // one never makes ARRIVAL MISSED say they left.
+        const unreadStampWords = unreadShift && !!alerts.left_garage_at && onPlanDay(alerts.left_garage_at) && departureStampActive(stampRow, nowMs);
+        // The words come from the kept stamp alone on such a tick: the GPS
+        // time is then the stamp's shift's own last point, or none, never
+        // another crew's (ninth review nit, 2026-12-09).
+        const wordsFromStamp = unreadStampWords && boxesMovement !== 'departed';
+        // The stamp speaks for the boxes on such a tick, and on any tick
+        // where the boxes are on the van by the stamp alone (no shift reads
+        // 'departed'): the GPS time is then the stamp's shift's own newest
+        // point, or none, never another crew's (ninth review follow-up: a
+        // failed read of the van's shift beside a quiet helper printed the
+        // helper's time).
+        const stampSpeaks = wordsFromStamp || (boxesMovement === 'departed' && movement !== 'departed');
+        const stampFact = stampSpeaks ? shiftFacts.find((f) => f.id === alerts.left_garage_shift) : null;
+        // The stamp alone speaks for the boxes only when the shift that carried
+        // them sent a GPS point AFTER the stamp (an errand that went quiet
+        // sent none). A tick that could not read that shift's GPS keeps the
+        // stamp's words (nothing to check against).
+        const stampLeftMs = alerts.left_garage_at ? new Date(alerts.left_garage_at).getTime() : NaN;
+        const stampBacked = !stampSpeaks || unreadShift
+          || (!!stampFact && finite(stampFact.gpsMs) && finite(stampLeftMs) && stampFact.gpsMs > stampLeftMs);
+        const saysDeparted = !claimed && (boxesMovement === 'departed' || unreadStampWords) && stampBacked;
+        const stampVouches = !!alerts.left_garage_at && onPlanDay(alerts.left_garage_at) && departureStampActive(stampRow, nowMs);
+        const boxesVouched = marketHasGarage && (stampVouches || movementVouched);
+        const stage = alertStage({ nowMs, leaveByMs: new Date(row.leave_by_at).getTime(), arriveAtMs: arriveMs, movement: alertMovement, etaMs, alerts, silenced: !!saved.silenced_at, claimed });
         if (!stage) continue;
         const key = stageKey(stage.stage, stage.index);
         const stampAll = (extra) => {
@@ -8979,7 +10183,35 @@ export async function runDeparturePlanScan(env) {
           minutesToLeave: (new Date(row.leave_by_at).getTime() - nowMs) / 60000,
           multiStop: plannedByMarketDay.get(mdKey) || 0, unsilencedByTimeChange: !!alerts.unsilenced_note,
           claim: claimed && stage.claim ? { name: saved.ack_name || (mover && mover.worker_name) || 'The crew', atIso: saved.pickup_seen_at } : null,
-          gpsSeenIso: mover && trails.get(mover.id) && trails.get(mover.id).newest ? trails.get(mover.id).newest.at : null,
+          // The GPS saw the boxes leave (no crew claim): ARRIVAL MISSED says
+          // so, with the first tick the departure was seen, instead of
+          // 'nobody has left' (fourth and fifth reviews, 2026-12-07).
+          // The words read the stamp even on a tick when a shift's GPS
+          // could not be read (eighth review nit): that rule only picks the
+          // ladder stage; ARRIVAL MISSED always sends, and a kept stamp is
+          // still the truth about the boxes.
+          // A failed shifts read, or a failed GPS read of the stamp's shift,
+          // leaves no movement to read ('nobody'), so on that tick the kept
+          // stamp alone speaks for the boxes (ninth review nit: it said
+          // 'nobody has left').
+          // Thirteenth review (2026-12-12): a stamp the phone never backed up
+          // (no GPS point after it, read this tick) cannot say the boxes
+          // left: the words fall back to 'nobody has left' (stampBacked).
+          // Fifteenth review (2026-12-12): 'the boxes left' only when THIS
+          // job's boxes are vouched for: a live departure stamp (written under
+          // the one-job rule), a trip that passes the same rule now, or the
+          // crew's own tap (never for a market with no garage, where a crew
+          // moving off its clock-in spot is a guess about where the boxes
+          // are). Any other departure says 'a crew left, nobody has confirmed
+          // these boxes' (crewLeft).
+          boxesLeft: saysDeparted && boxesVouched,
+          crewLeft: saysDeparted && !boxesVouched,
+          leftIso: saysDeparted && boxesVouched && alerts.left_garage_at ? alerts.left_garage_at : null,
+          // When the boxes are on the van by the departure stamp (the GPS
+          // has gone quiet), the GPS time is the newest point of the shift
+          // that carried them, never another crew's (seventh review nit).
+          gpsSeenIso: stampSpeaks ? (stampFact && finite(stampFact.gpsMs) ? new Date(stampFact.gpsMs).toISOString() : null)
+            : (mover && trails.get(mover.id) && trails.get(mover.id).newest ? trails.get(mover.id).newest.at : null),
           ack: saved.ack_at && !claimed ? { kind: 'on_my_way', name: saved.ack_name || 'The crew', atIso: saved.ack_at } : null,
         };
         const texts = departureAlertTexts(row, o, ctx);
@@ -9016,6 +10248,15 @@ export async function runDeparturePlanScan(env) {
 // Runs on the hourly cron. Each market sends during its own 18:00 to
 // 21:00 window; the stable queue id makes a repeat a no-op, so a missed
 // 18:00 tick is caught at 19:00 and never sent twice.
+// CREW_NOTES_POINTER (a worker secret, documented in wrangler.toml): 'on'
+// lets the crew's day-before line say 'Drop-off notes in the app'. Unset
+// or any other value means off. Keep it off until the HC Field build that
+// shows drop-off notes (build 45) is on the crew's phones, so the pointer
+// never sends them to a screen that does not exist (review nit,
+// 2026-12-07). Exported for the tests.
+export function crewNotesPointerOn(env) {
+  return String((env && env.CREW_NOTES_POINTER) || '').trim().toLowerCase() === 'on';
+}
 export async function runDayBeforeDepartureScan(env) {
   const counts = { markets: 0, sent: 0, skipped: 0, failed: 0 };
   try {
@@ -9027,7 +10268,11 @@ export async function runDayBeforeDepartureScan(env) {
       const today = dayInZone(nowMs, market);
       const tomorrow = new Date(Date.UTC(...today.split('-').map(Number).map((v, i) => (i === 1 ? v - 1 : v))) + 86400000).toISOString().slice(0, 10);
       const nextDay = new Date(Date.UTC(...tomorrow.split('-').map(Number).map((v, i) => (i === 1 ? v - 1 : v))) + 86400000).toISOString().slice(0, 10);
-      const orders = await fetchSb(env, 'orders?select=id,client_name,venue,delivery_notes,delivery_at_utc,stage,market,coconuts_qty' +
+      // delivery_request rides along so the printed destination can swap an
+      // on-site location mirror for its venue (bannerPlace, 2026-12-07).
+      // event_start_at and invoice_fulfillment feed the crew gate behind
+      // 'Ask for' and the drop-off notes pointer (A4, 2026-12-07).
+      const orders = await fetchSb(env, 'orders?select=id,client_name,venue,delivery_notes,delivery_at_utc,event_start_at,stage,market,coconuts_qty,delivery_request,invoice_fulfillment' +
         '&stage=in.(quoted,invoiced,deposit_paid,paid_full)&market=eq.' + encodeURIComponent(market) +
         '&delivery_at_utc=gte.' + tomorrow + 'T00:00:00Z&delivery_at_utc=lt.' + nextDay + 'T00:00:00Z&order=delivery_at_utc.asc&limit=100');
       if (!orders || !orders.length) continue;
@@ -9035,7 +10280,7 @@ export async function runDayBeforeDepartureScan(env) {
       const plans = new Map(((await fetchSb(env, 'order_departures?select=*&plan_date=eq.' + tomorrow + '&market=eq.' + encodeURIComponent(market) + '&limit=200')) || []).map((p) => [p.order_id, p]));
       const resolved = await resolveMarketRecipients(env, market, { recipients: 'all', nowMs });
       const unreachableNames = resolved.people.filter((p) => resolved.unreachable.includes(p.email)).map((p) => p.name || 'a crew member');
-      const text = dayBeforeLines(market, orders, plans, [], [], unreachableNames, { day: tomorrow });
+      const text = dayBeforeLines(market, orders, plans, [], [], unreachableNames, { day: tomorrow, notesPointer: crewNotesPointerOn(env) });
       const manageId = await derivedQueueId('hc-daybefore-v1\0' + market + '\0' + tomorrow, 'manage');
       const teamId = await derivedQueueId('hc-daybefore-v1\0' + market + '\0' + tomorrow, 'team');
       const manage = await sendPushToMarket(env, market, text.title, text.manageBody, { recipients: 'manage', queueId: manageId, collapseId: 'day-' + market + '-' + tomorrow, threadId: 'day-' + market + '-' + tomorrow, kind: 'day_before', day: tomorrow });
@@ -9051,29 +10296,225 @@ export async function runDayBeforeDepartureScan(env) {
   }
   return counts;
 }
-// The lock-screen card for a market today: the soonest planned job's
-// departureCard (status words plus stage, headline, jobTag, leaveByISO,
-// etaISO, lateMinutes), or null when there is no plan or the plan has
-// nothing to say yet. Read once per tick by the shift status scan. The
-// order is read only for the job tag: when that read fails the card
-// still goes out with the venue word alone.
+// Which of today's rows the lock-screen card follows (A3, 2026-12-07):
+// a just-arrived job for 30 minutes after its arrival stamp
+// (alerts.arrived_at, written by the scan on the flip), so the crew see
+// "On site"; otherwise the next planned job by leave-by (one with a
+// leave-by first). An arrived row with no stamp, or a stamp 30 minutes old
+// or more, is finished and never shown. Null when nothing is left.
+// The hold ends early once a planned job still due after this arrival
+// needs the crew on the road within 15 minutes (CARD_NEXT_LEAVE_MARGIN_MS,
+// review nit 2026-12-07), so the card counts down to the next departure,
+// or shows it late, instead of saying On site. How that is read depends
+// on where the job's boxes are (third review, 2026-12-07):
+//   - boxes still at the garage (boxesOnVan false): its leave-by, which
+//     is measured from the garage, is 15 minutes away or past;
+//   - boxes already on the van (boxesOnVan: movement 'departed', or a
+//     departure seen today while the crew's GPS has gone quiet, as an
+//     iPhone parked at a stop sends no points; the usual multi-stop day:
+//     every job's boxes leave in one garage visit): the garage
+//     leave-by means nothing any more (it passed before the crew even
+//     reached stop 1), so the job's own ETA from where the crew stand is
+//     used: its ETA plus 15 minutes reaches its due time (the alarm's
+//     time, alarmArriveMs). With no ETA on file, once the due time itself
+//     is 15 minutes away or past.
+// 'Due after this arrival'
+// reads the job's arrival times, not its leave-by (second review,
+// 2026-12-07): a job 2 whose leave-by passed while the crew were driving
+// to job 1 is late, not stale. Twelfth review (2026-12-12): a planned job
+// whose latest arrival time has already passed is late too and cuts the
+// hold; only a row with no arrival time falls back to its leave-by.
+// A planned job due BEFORE a job the crew have already reached (earlier
+// than that job on the customer's clock AND on the crew's clock, that
+// less each row's cushion; twelfth review, 2026-12-12) was done or
+// skipped with no arrival seen
+// (fourth review, 2026-12-07: outside the 300 m arrival circle at a big
+// site): it never cuts a hold and is never picked again, so it cannot
+// take the card over for the rest of the day. The reached job's alarm
+// time (the earlier of its time on file and a pending coordinator time)
+// is used, not its later time, so a pending later time on a reached job
+// never hides the real next stop (fifth review, 2026-12-07).
+export const CARD_ARRIVED_HOLD_MS = 30 * 60000;
+// Whether a job's boxes are already on the van: its movement is
+// 'departed', or the GPS SAW them leave today (alerts.left_garage_at,
+// stamped by the scan the first tick a shift whose own trail today shows
+// the garage reads 'departed', and cleared when that shift is back at the
+// garage, when no pickup is held, or on another day; sixth review) and
+// has since gone quiet ('unknown'). A garage visit alone (pickup_seen_at,
+// usually the clock-in) is not enough: a phone sitting still at the
+// garage sends no points and reads 'unknown' too (fifth review,
+// 2026-12-07). Seventh review (2026-12-07): ONLY a quiet phone counts.
+// The scan clears the stamp when the shift that carried the boxes clocks
+// out or is back at the garage, and when any other crew on shift was
+// last seen at the garage (that could be the driver, still loading), so
+// 'at_origin' and 'nobody' always get the full garage ladder, the same
+// as the live version. A nag too many is safe; a silent late job is not.
+// Twelfth review (2026-12-12): the stamp also EXPIRES. It counts only while
+// now is within the drive, the ferry allowance and half an hour of the
+// time it was stamped (departureStampActive), so a short errand that went
+// quiet cannot silence the ladder for the rest of the day.
+// Moving with no pickup is never on the van.
+// Twelfth review (2026-12-12): the quiet stamp expires. It counts only
+// while the van could still be on the way (departureStampActive): the time
+// the GPS saw it leave plus the drive, the ferry allowance and half an
+// hour. A short errand out of the garage with a phone that then went quiet
+// used to silence the whole late ladder for the rest of the day. Pass nowMs
+// to apply it (the scan and the card reader do); without nowMs only the
+// stamp's presence is read (older callers).
+export const DEPARTURE_STAMP_MARGIN_MS = 30 * 60000;
+// Thirteenth review (2026-12-12): a stamp the phone never backs up (no point
+// after it) cannot tell an errand from a real trip, so it also stops counting
+// 10 minutes after the later of the stamp and the garage leave-by, however
+// long the drive is. The late ladder (LEAVE NOW, Late 10, 30, 60) then
+// resumes within minutes of leave-by instead of staying silent for the whole
+// drive. Cost: a van really en route with a dead phone gets the ordinary Late
+// banners (the live behavior): a nag too many, never a silent late job.
+export const DEPARTURE_STAMP_AFTER_LEAVE_BY_MS = 10 * 60000;
+export function departureStampActive(row, nowMs) {
+  const r = row || {};
+  const left = r.alerts && typeof r.alerts === 'object' ? r.alerts.left_garage_at : null;
+  if (!left) return false;
+  if (nowMs === undefined || nowMs === null) return true;
+  const leftMs = new Date(left).getTime();
+  if (!finite(leftMs) || !finite(nowMs)) return false;
+  // A row with no usable drive time cannot say how long the trip is: the
+  // stamp does not count (the safe side, a nag too many).
+  const drive = Number(r.drive_seconds);
+  if (r.drive_seconds === null || r.drive_seconds === undefined || !Number.isFinite(drive) || drive < 0) return false;
+  const ferryMs = r.has_ferry ? FERRY_QUEUE_SECONDS * 1000 : 0;
+  let until = leftMs + drive * 1000 + ferryMs + DEPARTURE_STAMP_MARGIN_MS;
+  // The leave-by cap. A row with no leave_by_at at all (older callers) keeps
+  // the drive window alone; one with an unreadable leave_by_at does not count.
+  if (r.leave_by_at !== null && r.leave_by_at !== undefined) {
+    const leaveByMs = new Date(r.leave_by_at).getTime();
+    if (!finite(leaveByMs)) return false;
+    until = Math.min(until, Math.max(leftMs, leaveByMs) + DEPARTURE_STAMP_AFTER_LEAVE_BY_MS);
+  }
+  return nowMs <= until;
+}
+export function boxesOnVan(row, nowMs) {
+  const r = row || {};
+  if (r.movement === 'departed') return true;
+  return r.movement === 'unknown' && departureStampActive(r, nowMs);
+}
+// The newest GPS time of the shift that carried the boxes, when the boxes
+// count as on the van only by the departure stamp (the GPS went quiet);
+// null otherwise. ARRIVAL MISSED prints it (seventh review nit,
+// 2026-12-07: it printed another crew's newest point, at the garage).
+export const CARD_NEXT_LEAVE_MARGIN_MS = 15 * 60000;
+// Two departures this close together are one trip (see departureSpent).
+export const DEPARTURE_SAME_TRIP_MS = 15 * 60000;
+export function nextCardPlan(rows, nowMs) {
+  const list = (rows || []).filter((r) => r && typeof r === 'object');
+  const arrivedMs = (r) => {
+    const stamp = r.alerts && typeof r.alerts === 'object' ? r.alerts.arrived_at : null;
+    return stamp ? new Date(stamp).getTime() : NaN;
+  };
+  // The latest arrival time the job has (on file, or a pending coordinator
+  // time with its cushion added back), on the customer's clock like
+  // alarmArriveMs: the job may still be ahead until then.
+  const lastDueMs = (q) => {
+    const onFile = q.arrive_at ? new Date(q.arrive_at).getTime() : NaN;
+    const alt = q.alt_arrive_at ? new Date(q.alt_arrive_at).getTime() : NaN;
+    const times = [onFile, finite(alt) ? alt + planBufferSeconds(q) * 1000 : NaN].filter(finite);
+    return times.length ? Math.max(...times) : NaN;
+  };
+  // Planned jobs, less those due before a job already reached (see above).
+  // Twelfth review (2026-12-12): 'before' is judged on BOTH clocks, the
+  // customer's (the time on file) and the crew's (that less each row's
+  // cushion), against one reached job. A cushioned job reached first
+  // (on file 3:00 PM, crew 2:00 PM) must not hide an owner-set job at 2:30
+  // PM that is still ahead of the crew; and an owner-set job reached at 2:00
+  // PM must not hide a cushioned one on file at 2:30 PM. A job counts as
+  // passed only when it is earlier on both, so a mixed day errs toward
+  // showing the job (a nag too many, never a hidden late job).
+  const reached = list.filter((r) => r.state === 'arrived').map((r) => {
+    const due = alarmArriveMs(r);
+    return { due, crew: finite(due) ? due - planBufferSeconds(r) * 1000 : NaN };
+  }).filter((r) => finite(r.due));
+  const passed = (q) => {
+    const due = lastDueMs(q);
+    if (!finite(due)) return false;
+    const crew = due - planBufferSeconds(q) * 1000;
+    return reached.some((r) => due < r.due && crew < r.crew);
+  };
+  const planned = list.filter((r) => r.state === 'planned' && !passed(r));
+  const leaveMs = (r) => (r.leave_by_at ? new Date(r.leave_by_at).getTime() : NaN);
+  const byLeave = planned.filter((r) => finite(leaveMs(r))).sort((a, b) => leaveMs(a) - leaveMs(b));
+  // Twelfth review (2026-12-12): a planned job whose due time has already
+  // passed counts as due after this arrival too. The older 'stale' rule
+  // (every arrival time behind the crew when they arrived) read a job 2 due
+  // at 6:30 PM, with the crew reaching job 1 at 6:40 PM, as done; it is the
+  // late job. A job the crew skipped is already hidden by 'passed' above.
+  const dueAfter = (q, r) => {
+    const due = lastDueMs(q);
+    if (finite(due)) return due > arrivedMs(r) || due <= nowMs;
+    return leaveMs(q) >= arrivedMs(r);
+  };
+  // Whether job q needs the crew on the road within the margin (see above).
+  const leavesSoon = (q) => {
+    const due = alarmArriveMs(q);
+    if (boxesOnVan(q, nowMs) && finite(due)) {
+      const eta = q.eta_at ? new Date(q.eta_at).getTime() : NaN;
+      return finite(eta) ? eta + CARD_NEXT_LEAVE_MARGIN_MS >= due : due <= nowMs + CARD_NEXT_LEAVE_MARGIN_MS;
+    }
+    return leaveMs(q) <= nowMs + CARD_NEXT_LEAVE_MARGIN_MS;
+  };
+  const nextLeaveSoon = (r) => byLeave.some((q) => dueAfter(q, r) && leavesSoon(q));
+  const onSite = list
+    .filter((r) => r.state === 'arrived' && finite(arrivedMs(r)) && nowMs - arrivedMs(r) < CARD_ARRIVED_HOLD_MS && !nextLeaveSoon(r))
+    .sort((a, b) => arrivedMs(b) - arrivedMs(a))[0];
+  if (onSite) return onSite;
+  return byLeave[0] || planned[0] || null;
+}
+// The lock-screen card for a market today: the departureCard (status
+// words plus stage, headline, jobTag, leaveByISO, etaISO, lateMinutes) of
+// the row nextCardPlan picks, or null when there is no plan or the plan
+// has nothing to say yet. Read once per tick by the shift status scan.
+// The order is read only for the job tag: when that read fails the card
+// still goes out, with NO place in the tag (review nit, 2026-12-07):
+// without delivery_request the on-site location mirror cannot be told
+// apart from a venue, so the stored destination is never a tag source.
 export async function departureCardStatusForMarket(env, market, nowMs) {
   try {
     const today = dayInZone(nowMs, market);
-    const rows = await fetchSb(env, 'order_departures?select=order_id,leave_by_at,arrive_at,dest_address,movement,eta_at,state&plan_date=eq.' + today + '&market=eq.' + encodeURIComponent(marketKey(market)) + '&state=in.(planned,arrived)&order=leave_by_at.asc.nullslast&limit=5');
-    const plan = (rows || []).find((r) => r.leave_by_at) || (rows || [])[0];
+    // alt_arrive_at: the card's 'due' is the alarm's time (A2). alerts: the
+    // arrival stamp (A3). dest_source: a venue-sourced destination is read
+    // from the order's current venue (planPlace). Up to 20 rows, so a long
+    // day's finished jobs never push the next one out of the read
+    // (2026-12-07).
+    // alerts also carries left_garage_at for boxesOnVan (fifth review).
+    const rows = await fetchSb(env, 'order_departures?select=order_id,leave_by_at,arrive_at,alt_arrive_at,buffer_seconds,drive_seconds,has_ferry,dest_source,dest_address,movement,eta_at,state,alerts&plan_date=eq.' + today + '&market=eq.' + encodeURIComponent(marketKey(market)) + '&state=in.(planned,arrived)&order=leave_by_at.asc.nullslast&limit=20');
+    // A departure stamp from another day says nothing about today (sixth
+    // review, 2026-12-07): the scan clears it on its next tick, and the
+    // card ignores it until then.
+    const stampToday = (iso) => {
+      const ms = iso ? new Date(iso).getTime() : NaN;
+      return finite(ms) && dayInZone(ms, market) === today;
+    };
+    const todays = (rows || []).map((r) => (r && r.alerts && typeof r.alerts === 'object' && r.alerts.left_garage_at && !stampToday(r.alerts.left_garage_at)
+      ? { ...r, alerts: { ...r.alerts, left_garage_at: null } } : r));
+    const plan = nextCardPlan(todays, nowMs);
     if (!plan) return null;
-    const args = { plan: { ...plan, venue: plan.dest_address }, nowMs, movement: plan.movement, etaMs: plan.eta_at ? new Date(plan.eta_at).getTime() : null, market };
+    // An arrived job is finished: the card says On site, never an ETA back to it.
+    const arrived = plan.state === 'arrived';
+    // Boxes on the van with the GPS gone quiet read as en route, never as
+    // a garage leave-by gone late (boxesOnVan, fourth review, 2026-12-07).
+    const movement = arrived ? 'arrived' : (boxesOnVan(plan, nowMs) ? 'departed' : plan.movement);
+    const args = { plan: { ...plan, venue: plan.dest_address }, nowMs, movement, etaMs: !arrived && plan.eta_at ? new Date(plan.eta_at).getTime() : null, market };
     // Words first, with no order read: a plan with nothing to say yet costs
     // no second round trip. The order row (for the job tag) is read only
     // when the card has words.
     if (!departureCard({ ...args, order: null }).status) return null;
     let order = null;
     if (plan.order_id) {
-      const orders = await fetchSb(env, 'orders?select=id,client_name,venue,delivery_notes&id=eq.' + encodeURIComponent(plan.order_id) + '&limit=1');
+      // delivery_request is read only so the tag can swap an on-site
+      // location mirror for its venue (tagPlace, 2026-12-07).
+      const orders = await fetchSb(env, 'orders?select=id,client_name,venue,delivery_notes,delivery_request&id=eq.' + encodeURIComponent(plan.order_id) + '&limit=1');
       order = (orders || []).find((o) => o.id === plan.order_id) || null;
     }
-    const card = departureCard({ ...args, order });
+    const card = order ? departureCard({ ...args, order })
+      : departureCard({ ...args, plan: { ...args.plan, venue: '', dest_address: '' }, order: null });
     return card.status ? card : null;
   } catch (e) {
     console.error('departureCardStatusForMarket error:', e);
@@ -9108,10 +10549,18 @@ export function proposalTexts(kind, order, ctx) {
   const c = ctx || {};
   const tag = surname(order && order.client_name);
   const day = weekdayDayLabel(c.day);
-  const onFile = c.onFileText ? `"${c.onFileText}" (${c.onFileSource}${c.onFileChecked ? ', checked ' + formatDeliveryDay(c.onFileChecked) : ''})` : 'no clock time';
-  const onFileShort = c.onFileText ? c.onFileText : 'no clock time';
+  // The window on file only when it reads like a time (bannerWindow,
+  // 2026-12-07): it is free text, so a code typed into it stays in the app.
+  const shownFile = bannerWindow(c.onFileText);
+  const fileFrom = `(${c.onFileSource}${c.onFileChecked ? ', checked ' + formatDeliveryDay(c.onFileChecked) : ''})`;
+  const onFile = !shownFile ? 'no clock time'
+    : shownFile === WINDOW_IN_APP ? `the window ${WINDOW_IN_APP} ${fileFrom}` : `"${shownFile}" ${fileFrom}`;
+  const onFileShort = shownFile || 'no clock time';
   if (kind === 'time_change') {
-    const evidence = c.evidence ? ` (${c.where && c.where.startsWith('attachment:') ? 'PDF timeline' : 'email'}: "${c.evidence}")` : '';
+    // The quoted email line is left out when it carries access details (a
+    // gate code or a call line beside the time; second review, 2026-12-07).
+    const quote = c.evidence && !placeHasAccessDetails(c.evidence) ? c.evidence : '';
+    const evidence = quote ? ` (${c.where && c.where.startsWith('attachment:') ? 'PDF timeline' : 'email'}: "${quote}")` : '';
     // A customer's own time is moved one hour earlier (crewArrivalFromEmail):
     // the banner says both, so 12:00 PM next to "deliver at 1pm" is clear.
     // clockLabel output only ('1:00 PM'), never free text, so it prints as is.
@@ -9138,7 +10587,7 @@ export function proposalTexts(kind, order, ctx) {
     };
   }
   if (kind === 'linked_no_time') {
-    const venue = venueTag(order && (order.venue || order.delivery_notes));
+    const venue = venueTag(tagPlace(order, order && order.venue) || tagPlace(order, order && order.delivery_notes));
     const why = c.why === 'no_text_layer' ? 'PDF attached, NOT readable (no text layer). Open it in Outlook.'
       : c.why === 'reader_missing' ? 'PDF reader not installed, NOT read. Open it in Outlook.'
       : c.why === 'pdf_no_time' ? 'PDF read, no arrival time found. Open it in Outlook, then set the time in Calendar if it changed.'
